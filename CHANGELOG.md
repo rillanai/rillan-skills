@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1](https://github.com/rillanai/rillan-skills/compare/v1.2.0...v1.2.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **deps:** bump go directive to 1.26.11 for stdlib vulnerability fixes ([f957482](https://github.com/rillanai/rillan-skills/commit/f95748248f3255b123b1fd42b4fcf3b222c04d12))
+* **install:** never overwrite or delete skills rillan-skills did not install ([5ddacef](https://github.com/rillanai/rillan-skills/commit/5ddacef523907d0ff9c4bc8f564ddd9953aa663a))
+* **install:** never overwrite or delete skills rillan-skills did not install ([13e7124](https://github.com/rillanai/rillan-skills/commit/13e71242225fb6b1a35a0f107699730f2920bcf3))
+
 ## [1.2.0](https://github.com/rillanai/rillan-skills/compare/v1.1.0...v1.2.0) (2026-06-30)
 
 
