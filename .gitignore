@@ -30,3 +30,7 @@ Thumbs.db
 
 # direnv
 .envrc.local
+
+# Python bytecode (skill helper scripts and their tests)
+__pycache__/
+*.pyc
