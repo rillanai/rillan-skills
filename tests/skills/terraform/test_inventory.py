@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.skills._util import require_tools, run_script, script_path
+from tests.skills._util import require_working_tool, run_script, script_path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -220,6 +220,17 @@ class InventoryEdgeCases(unittest.TestCase):
 
 
 class InventoryInterface(unittest.TestCase):
+    def test_existing_out_is_reused_and_foreign_files_kept(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t)
+            (out / "notes.txt").write_text("keep me\n", encoding="utf-8")
+            (out / "fmt_check.csv").write_text("path\nstale.tf\n", encoding="utf-8")
+            res = run_script("terraform", "inventory.py", "--root", FIXTURES / "basic", "--out", out)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((out / "notes.txt").read_text(encoding="utf-8"), "keep me\n")
+            self.assertFalse((out / "fmt_check.csv").exists())
+            self.assertTrue((out / "resource_index.csv").is_file())
+
     def test_bad_root_is_usage_error(self):
         res = run_script("terraform", "inventory.py", "--root", FIXTURES / "does-not-exist")
         self.assertEqual(res.returncode, 2)
@@ -236,7 +247,7 @@ class InventoryInterface(unittest.TestCase):
         self.assertIn("terraform or tofu", res.stderr)
 
     def test_validate_fmt_clean_fixture(self):
-        require_tools("terraform")
+        require_working_tool("terraform", "version")
         res = run_script("terraform", "inventory.py", "--root", FIXTURES / "basic", "--validate")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("fmt -check (terraform): 0 file(s) need formatting", res.stdout)

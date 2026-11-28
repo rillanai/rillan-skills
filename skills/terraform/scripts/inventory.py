@@ -38,6 +38,9 @@ Writes a summary to stdout. With --out DIR it also writes these CSVs:
   errors.csv        file,line,message  (files that could not be parsed)
   fmt_check.csv     path  (only with --validate: files `fmt -check` flags)
 
+An existing --out is reused: the files above are replaced (fmt_check.csv is
+removed when --validate is not given) and nothing else there is touched.
+
 resource_index.csv has one row per block per module address it is reachable
 at (a child module called twice yields two rows); module_path is `root` for
 blocks in a root module and blank when no root reaches the module.
@@ -49,7 +52,8 @@ that could be taken for a tool flag); they are listed in files.csv with kind
 `skipped` and in the summary.
 
 --validate runs `terraform fmt -check -recursive <absolute --root>` (or `tofu`
-when terraform is absent). It is read-only; init, plan and apply are never run.
+when terraform is absent). It is read-only and offline and writes nothing;
+`terraform validate` (which needs init), init, plan and apply are never run.
 
 Exit codes: 0 success; 1 inventory written but some files could not be parsed
 or `fmt -check` flagged files; 2 usage error; 3 --validate given and neither
@@ -1030,6 +1034,10 @@ def main(argv=None):
         if fmt_paths is not None:
             write_csv(out, "fmt_check.csv", ["path"], [(p,) for p in fmt_paths])
             names.append("fmt_check")
+        elif (out / "fmt_check.csv").is_file():
+            # This script's own output from an earlier --validate run; a stale
+            # copy would misreport formatting. Nothing else in --out is touched.
+            (out / "fmt_check.csv").unlink()
         summary.append(f"CSVs written to {out.as_posix()}: " + ", ".join(f"{n}.csv" for n in names))
     else:
         summary.append("pass --out DIR to write the CSVs")
