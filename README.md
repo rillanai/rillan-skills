@@ -173,11 +173,18 @@ bundled pack version (`<!-- version: X.Y.Z -->`) is compared against the manifes
 `downgraded A.B.C->X.Y.Z`. A downgrade (installed version newer than bundled) is
 **skipped by default** — pass `--force` to overwrite it.
 
+`install` never writes over content it did not install. If a pack's path
+(`<base>/<pack>/` or `<base>/<pack>.md`) already exists, is not recorded in the
+manifest, and its router has no `<!-- version: X.Y.Z -->` marker, the pack is
+skipped with a warning — even with `--force`. Move the existing skill aside to
+install the bundled one. Empty leftover directories are filled normally.
+
 `uninstall` removes only the files the manifest recorded — and only those that
 resolve inside the scope root — so it never deletes unrelated skills sharing a
 directory. For installs that predate the manifest (no recorded entry for a tool),
 `uninstall` falls back to removing the known pack paths (`<base>/<pack>/` or
-`<base>/<pack>.md`) that exist on disk.
+`<base>/<pack>.md`) whose router carries a version marker; same-named paths
+without one are left in place.
 
 ### Other commands
 
@@ -458,7 +465,7 @@ Each pack is versioned by a `<!-- version: X.Y.Z -->` comment in its router `SKI
 
 - **Same version** — skipped (use `--force` to overwrite).
 - **Different version** — overwrites the whole pack (router + mode files) with the bundled version.
-- **No prior version** — fresh install.
+- **No prior version** — fresh install, unless a same-named skill not installed by `rillan-skills` is already there, in which case it is left untouched and skipped.
 
 Check what's bundled with `rillan-skills list`.
 

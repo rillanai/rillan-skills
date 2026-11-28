@@ -185,6 +185,13 @@ func Run(efs fs.FS, opts Options) (int, error) {
 		}
 		for _, p := range packs {
 			marker := routerDest(t, base, p.Name)
+			// Never write over something this installer did not put there:
+			// not even --force overrides this, since it would destroy
+			// user-authored content that shares a bundled pack's name.
+			if man.find(string(t), p.Name) < 0 && unmanagedOnDisk(t, base, p.Name) {
+				opts.Logger("[!] %s/%s: %s exists and was not installed by rillan-skills — skipping (move it aside to install the bundled pack)", t, p.Name, InstalledPath(t, base, p.Name))
+				continue
+			}
 			// The manifest is the authoritative record; fall back to the
 			// installed router's version marker for installs predating it.
 			recorded := man.Recorded(string(t), p.Name)
@@ -391,6 +398,32 @@ func parseVersion(body []byte) string {
 		return string(m[1])
 	}
 	return ""
+}
+
+// managedOnDisk reports whether the pack's router at base carries a version
+// marker, identifying an install by this tool (including installs that predate
+// the manifest).
+func managedOnDisk(t Tool, base, pack string) bool {
+	_, ok := readVersion(routerDest(t, base, pack))
+	return ok
+}
+
+// unmanagedOnDisk reports whether the pack's install path holds content this
+// installer did not write: it exists, is not an empty directory, and has no
+// version-marked router.
+func unmanagedOnDisk(t Tool, base, pack string) bool {
+	p := InstalledPath(t, base, pack)
+	st, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if st.IsDir() {
+		entries, err := os.ReadDir(p)
+		if err == nil && len(entries) == 0 {
+			return false
+		}
+	}
+	return !managedOnDisk(t, base, pack)
 }
 
 // readVersion returns the version comment of an installed skill file if it
