@@ -67,10 +67,13 @@ python3 <skill-dir>/scripts/inventory.py --root . --out <scratch-dir>/go-audit
 It needs `go` on `PATH` (exit 3 if missing), runs offline, never edits the
 checkout, and uses `deadcode` when it is on `PATH`. Stdout is a Markdown summary
 (totals, commands, entrypoint call sites, evidence limits,
-`UNREVIEWED/INACCESSIBLE`); `--help` lists every CSV column. `--out` gets
+`UNREVIEWED/INACCESSIBLE`); `--help` lists every CSV column. It skips hidden,
+vendored/build, and Go-ignored trees (listed in the summary; carry them into
+`UNREVIEWED/INACCESSIBLE` when in scope); add `--exclude GLOB` for other
+out-of-scope paths. `--out` gets
 `inventory_dirs.csv`, `inventory_files.csv`, `inventory_symbols.csv`,
 `entrypoints.csv`, `function_index.csv`, and `package_index.csv`, each split
-into `<name>.partNNN.csv` above 500 rows. Exit 1 means some packages or files
+into `<name>.partNN.csv` above 500 rows. Exit 1 means some packages or files
 failed to load: use the output and carry the listed gaps. Its rows are
 evidence; purposes, importance tags, and the meaning of a call site remain your
 judgment. Keep `--out` outside the checkout.

@@ -154,28 +154,59 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse((out / "function_index.csv").exists())
         names = sorted(p.name for p in out.glob("function_index.part*.csv"))
-        self.assertEqual(names, ["function_index.part001.csv", "function_index.part002.csv", "function_index.part003.csv"])
+        self.assertEqual(names, ["function_index.part01.csv", "function_index.part02.csv", "function_index.part03.csv"])
         parts = [read_csv(out / n) for n in names]
         self.assertEqual([len(p) - 1 for p in parts], [5, 5, 2])
         for p in parts:
             self.assertEqual(p[0], whole[0])
         self.assertEqual([r for p in parts for r in p[1:]], whole[1:])
-        self.assertIn("- function_index.part003.csv: 2 rows", res.stdout.splitlines())
+        self.assertIn("- function_index.part03.csv: 2 rows", res.stdout.splitlines())
         # Only the script's own outputs are replaced in an existing --out.
         self.assertEqual((out / "notes.txt").read_text(encoding="utf-8"), "keep\n")
         self.assertEqual((out / "function_index_notes.csv").read_text(encoding="utf-8"), "keep\n")
 
-    def test_skips_flag_like_paths(self):
-        require_tools("go")
+    def noisy_copy(self):
+        """The fixture plus copies of a package where discovery must not look:
+        an agent worktree under a hidden dir, vendor/, build/ (which `go list
+        ./...` would load), docs/ (for --exclude), and a flag-like file."""
         root = self.tmp / "mod"
         shutil.copytree(FIXTURE, root)
+        for extra in (".claude/worktrees/x/greet", "vendor/example.com/dep", "build/greet", "docs/greet"):
+            shutil.copytree(FIXTURE / "greet", root / extra)
         (root / "-notes.txt").write_text("x\n", encoding="utf-8")
-        res, out = self.inventory(root=root)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        paths = [r[0] for r in read_csv(out / "inventory_files.csv")[1:]]
-        self.assertNotIn("-notes.txt", paths)
-        self.assertIn("README.md", paths)
-        self.assertIn("1 path(s) skipped because a component starts with '-': `-notes.txt`", res.stdout)
+        return root
+
+    def assert_discovery(self, root, git):
+        res, out = self.inventory("--exclude", "docs", root=root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        clean, clean_out = self.inventory()
+        self.assertEqual(read_csv(out / "inventory_files.csv"), read_csv(clean_out / "inventory_files.csv"))
+        self.assertEqual(read_csv(out / "function_index.csv"), read_csv(clean_out / "function_index.csv"))
+        self.assertEqual(read_csv(out / "package_index.csv"), read_csv(clean_out / "package_index.csv"))
+        lines = res.stdout.splitlines()
+        for line in (
+            "- hidden: `.claude`",
+            "- vendored/build tree: `build`, `vendor`",
+            "- name starts with '-': `-notes.txt`",
+            "- --exclude docs: `docs`",
+            "- .go files: 7 (test: 2, generated: 1, build-ignored: 1, unlisted: 0)",
+        ):
+            self.assertIn(line, lines)
+        self.assertIn("- files from: " + ("git ls-files" if git else "filesystem walk"), res.stdout)
+
+    def test_discovery_skips_walk(self):
+        require_tools("go")
+        root = self.noisy_copy()
+        res = subprocess.run(["git", "-C", str(root), "rev-parse"], capture_output=True) if shutil.which("git") else None
+        if res is not None and res.returncode == 0:
+            self.skipTest("temporary directory is inside a git work tree")
+        self.assert_discovery(root, git=False)
+
+    def test_discovery_skips_git_untracked(self):
+        require_tools("go", "git")
+        root = self.noisy_copy()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        self.assert_discovery(root, git=True)
 
     def test_deadcode(self):
         require_tools("go", "deadcode")
@@ -213,10 +244,21 @@ class HelperTest(unittest.TestCase):
     def setUp(self):
         self.mod = load_script("go", SCRIPT)
 
-    def test_flag_like(self):
-        self.assertTrue(self.mod.flag_like("-x/a.go"))
-        self.assertTrue(self.mod.flag_like("a/--b/c.go"))
-        self.assertFalse(self.mod.flag_like("a/b-c/d.go"))
+    def test_skip_reason(self):
+        skip = self.mod.skip_reason
+        self.assertEqual(skip("-x/a.go"), ("name starts with '-'", "-x"))
+        self.assertEqual(skip("a/--b/c.go"), ("name starts with '-'", "a/--b"))
+        self.assertIsNone(skip("a/b-c/d.go"))
+        self.assertEqual(skip(".github/workflows/ci.yml"), ("hidden", ".github"))
+        self.assertEqual(skip("web/node_modules/x/y.js"), ("vendored/build tree", "web/node_modules"))
+        self.assertIsNone(skip("cmd/build.go"))
+        self.assertEqual(skip("pkg/build", is_dir=True), ("vendored/build tree", "pkg/build"))
+        self.assertEqual(skip("pkg/testdata/in.txt"), ("Go-ignored (testdata)", "pkg/testdata"))
+        self.assertEqual(skip("pkg/_old/x.go"), ("Go-ignored ('_' prefix)", "pkg/_old"))
+        self.assertEqual(skip("gen/api/x.go", ["gen/*"]), ("--exclude gen/*", "gen/api"))
+        self.assertEqual(skip("out/a.csv", out_rel="out"), ("--out directory", "out"))
+        self.assertIsNone(skip("tests/__init__.py"))  # only '_' directories are Go-ignored trees
+        self.assertIsNone(skip("."))
 
     def test_func_kind(self):
         kind = self.mod.func_kind

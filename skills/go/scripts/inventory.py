@@ -22,6 +22,7 @@ GOTOOLCHAIN=local.
 
 import argparse
 import csv
+import fnmatch
 import json
 import os
 import re
@@ -49,7 +50,7 @@ PACKAGE_COLUMNS = [
 ]
 
 HELP_EPILOG = f"""\
-outputs (with --out DIR; each split into NAME.partNNN.csv above the row limit):
+outputs (with --out DIR; each split into NAME.partNN.csv above the row limit):
   inventory_dirs.csv     {",".join(DIR_COLUMNS)}
   inventory_files.csv    {",".join(FILE_COLUMNS)}
   inventory_symbols.csv  {",".join(SYMBOL_COLUMNS)}  (exported, non-test)
@@ -60,14 +61,20 @@ outputs (with --out DIR; each split into NAME.partNNN.csv above the row limit):
   Paths are relative to --root with '/' separators. Lists inside a cell are
   ';'-joined. External-test files belong to package '<import path>_test'.
   flags: test, generated, build-ignored (excluded for this GOOS/GOARCH/tags),
-  unlisted (a .go file in no listed package: nested module, vendor, testdata).
+  unlisted (a .go file in no listed package, e.g. in a nested module).
   deadcode: 'unreachable' when `deadcode` reported it; blank otherwise.
   callers/callees: always blank (no precise call graph) - INFERENCE gap.
 
+Discovery: files come from `git ls-files` (honouring .gitignore) or a
+filesystem walk. On top of that, paths with any component that is hidden
+('.'), a Go-ignored tree ('_'-prefixed dir, testdata), a vendored/build tree (node_modules,
+vendor, target, dist, build, __pycache__), starts with '-', matches --exclude,
+or is the --out directory are skipped - files and packages alike - and listed
+in the summary.
+
 Offline: go runs with GOPROXY=off and GOTOOLCHAIN=local; missing modules are
-reported as dependency errors, not downloaded. Paths with a component starting
-with '-' are skipped and reported. `deadcode` (if on PATH) runs on the same
-absolute package pattern; tests are not used as its roots.
+reported as dependency errors, not downloaded. `deadcode` (if on PATH) runs on
+the same absolute package pattern; tests are not used as its roots.
 
 exit status: 0 ok; 1 ran but packages or files failed to load/parse;
 2 usage error; 3 `go` not on PATH.
@@ -348,9 +355,35 @@ def pattern(root):
     return str(root / "...")
 
 
-def flag_like(path):
-    """True when a relative path has a component a tool could read as a flag."""
-    return any(part.startswith("-") for part in path.split("/"))
+SKIP_DIRS = ("node_modules", "vendor", "target", "dist", "build", "__pycache__")
+
+
+def skip_reason(path, excludes=(), out_rel=None, is_dir=False):
+    """(reason, skipped prefix) when the discovery rules drop a path relative
+    to --root, else None. Checked component by component, so the prefix is the
+    outermost directory (or file) that triggered the skip."""
+    if path in ("", "."):
+        return None
+    parts = path.split("/")
+    for i, part in enumerate(parts):
+        prefix = "/".join(parts[:i + 1])
+        dir_part = is_dir or i < len(parts) - 1
+        if out_rel and prefix == out_rel:
+            return "--out directory", prefix
+        if part.startswith("-"):
+            return "name starts with '-'", prefix
+        if part.startswith("."):
+            return "hidden", prefix
+        if dir_part and part in SKIP_DIRS:
+            return "vendored/build tree", prefix
+        if dir_part and part == "testdata":
+            return "Go-ignored (testdata)", prefix
+        if dir_part and part.startswith("_"):
+            return "Go-ignored ('_' prefix)", prefix
+        for g in excludes:
+            if fnmatch.fnmatchcase(prefix, g):
+                return f"--exclude {g}", prefix
+    return None
 
 
 def parent(path):
@@ -358,23 +391,23 @@ def parent(path):
     return d[0] if len(d) == 2 else "."
 
 
-def list_files(root, exclude):
-    """Repository files relative to root, and how they were found."""
-    files, source = None, "filesystem walk (ignored files included)"
+def list_files(root, drop):
+    """Repository files relative to root that `drop` keeps, and how they were
+    found. `drop(path, is_dir)` records and rejects skipped paths."""
+    files, source = None, "filesystem walk (no .gitignore)"
     git = shutil.which("git")
     if git:
         res = run([git, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, dict(os.environ))
         if res.returncode == 0:
-            files = {f for f in res.stdout.split("\0") if f and (root / f).is_file()}
-            source = "git ls-files (tracked + untracked, not ignored)"
+            files = {f for f in res.stdout.split("\0") if f and not drop(f) and (root / f).is_file()}
+            source = "git ls-files (tracked + untracked, minus .gitignore)"
     if files is None:
         files = set()
         for d, dirs, names in os.walk(str(root)):
-            dirs[:] = [x for x in dirs if x != ".git"]
-            for n in names:
-                files.add(Path(d, n).relative_to(root).as_posix())
-    if exclude:
-        files = {f for f in files if f != exclude and not f.startswith(exclude + "/")}
+            base = Path(d).relative_to(root).as_posix()
+            base = "" if base == "." else base + "/"
+            dirs[:] = sorted(x for x in dirs if not drop(base + x, True))
+            files.update(base + n for n in names if not drop(base + n))
     return files, source
 
 
@@ -422,7 +455,7 @@ def write_parts(out, base, header, rows, per):
     chunks = [rows[i:i + per] for i in range(0, len(rows), per)] or [[]]
     written = []
     for n, chunk in enumerate(chunks, 1):
-        name = f"{base}.csv" if len(chunks) == 1 else f"{base}.part{n:03d}.csv"
+        name = f"{base}.csv" if len(chunks) == 1 else f"{base}.part{n:02d}.csv"
         with open(out / name, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh, lineterminator="\n")
             w.writerow(header)
@@ -466,7 +499,10 @@ def main(argv=None):
     )
     ap.add_argument("--root", default=".", help="Go module checkout to inventory (default: .)")
     ap.add_argument("--out", metavar="DIR", help="directory for the CSV artifacts, created if missing; in an "
-                    "existing DIR only this script's outputs (and their .partNNN chunks) are replaced")
+                    "existing DIR only this script's outputs (and their .partNN chunks) are replaced")
+    ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="skip paths relative to --root matching GLOB (fnmatch; a matching directory skips "
+                    "everything below it); repeatable")
     ap.add_argument("--rows-per-part", type=int, default=ROWS_PER_PART, metavar="N",
                     help=f"maximum data rows per CSV part (default: {ROWS_PER_PART})")
     ap.add_argument("--no-deadcode", action="store_true", help="do not run `deadcode` even if it is on PATH")
@@ -512,13 +548,24 @@ def inventory(go, root, args):
     module = next((p["Module"]["Path"] for p in pkgs if p.get("Module")), "")
 
     out_dir = None
-    exclude = None
+    out_rel = None
     if args.out:
         out_dir = Path(args.out).resolve()
         r = rel(out_dir)
-        exclude = None if r.startswith("..") or Path(r).is_absolute() else r
+        out_rel = None if r.startswith("..") or Path(r).is_absolute() else r
 
-    files, file_source = list_files(root, exclude)
+    skipped = defaultdict(set)
+
+    def drop(path, is_dir=False):
+        hit = skip_reason(path, args.exclude, out_rel, is_dir)
+        if hit:
+            skipped[hit[0]].add(hit[1])
+        return bool(hit)
+
+    files, file_source = list_files(root, drop)
+
+    all_ips = {p["ImportPath"] for p in pkgs}
+    pkgs = [p for p in pkgs if not drop(rel(p["Dir"]), True)]
 
     # file -> (package column, flags, package name from go list)
     go_files = {}
@@ -535,18 +582,13 @@ def inventory(go, root, args):
         for names, col, flags in groups:
             for n in names or []:
                 f = rel(d / n)
-                if not n.endswith(".go"):
+                # Never hand a tool a path component that starts with "-".
+                if not n.endswith(".go") or drop(f):
                     continue
                 go_files[f] = (col, list(flags))
                 base_of[f] = ip
                 listed.add(f)
     files |= listed
-    # Never hand a tool a path component that starts with "-".
-    skipped = sorted(f for f in files | set(go_files) if flag_like(f))
-    files -= set(skipped)
-    for f in skipped:
-        go_files.pop(f, None)
-        listed.discard(f)
 
     # Parse every listed Go file in one `go run` of the helper program.
     order = sorted(go_files)
@@ -643,9 +685,9 @@ def inventory(go, root, args):
     for p in pkgs:
         ip = p["ImportPath"]
         imps = p.get("Imports") or []
-        internal = sorted(i for i in imps if i in by_ip)
-        std = [i for i in imps if i not in by_ip and is_std(i)]
-        external = sorted(i for i in imps if i not in by_ip and not is_std(i))
+        internal = sorted(i for i in imps if i in all_ips)
+        std = [i for i in imps if i not in all_ips and is_std(i)]
+        external = sorted(i for i in imps if i not in all_ips and not is_std(i))
         err = first_line((p.get("Error") or {}).get("Err", ""))
         if err:
             load_errors.append(f"{ip}: {err}")
@@ -759,10 +801,15 @@ def inventory(go, root, args):
     if len(dep_errors) > 10:
         gaps.append(f"... {len(dep_errors) - 10} more packages with dependency errors")
     gaps += [f"parse error: {e}" for e in parse_errors]
-    if skipped:
-        gaps.append(f"{len(skipped)} path(s) skipped because a component starts with '-': "
-                    + ", ".join(f"`{f}`" for f in skipped[:20]))
     o += [f"- {g}" for g in gaps] or ["- none detected by the script"]
+    o.append("")
+    o.append("## Skipped by discovery rules")
+    for reason in sorted(skipped):
+        paths = sorted(skipped[reason])
+        o.append(f"- {reason}: " + ", ".join(f"`{p}`" for p in paths[:20])
+                 + (f" (+{len(paths) - 20} more)" if len(paths) > 20 else ""))
+    if not skipped:
+        o.append("- none")
     if written:
         o.append("")
         o.append(f"## Artifacts in `{args.out}`")
