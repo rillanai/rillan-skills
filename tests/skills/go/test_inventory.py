@@ -28,10 +28,20 @@ class InventoryTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="go-inventory-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
-    def inventory(self, *extra, root=FIXTURE):
-        out = self.tmp / "out"
-        res = run_script("go", SCRIPT, "--root", root, "--out", out, "--no-deadcode", *extra)
+    def inventory(self, *extra, root=FIXTURE, out="out", env=None):
+        out = self.tmp / out
+        args = ["--root", root, "--out", out, "--no-deadcode", *extra]
+        if env is None:
+            return run_script("go", SCRIPT, *args), out
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **env)
+        res = subprocess.run([sys.executable, str(script_path("go", SCRIPT)), *map(str, args)],
+                             env=env, capture_output=True, text=True, timeout=300)
         return res, out
+
+    def copy_fixture(self, name="mod"):
+        root = self.tmp / name
+        shutil.copytree(FIXTURE, root)
+        return root
 
     def test_function_index(self):
         require_tools("go")
@@ -148,12 +158,14 @@ class InventoryTest(unittest.TestCase):
         (out / "function_index.csv").write_text("stale\n", encoding="utf-8")
         (out / "notes.txt").write_text("keep\n", encoding="utf-8")
         (out / "function_index_notes.csv").write_text("keep\n", encoding="utf-8")
+        (out / "function_index.part01.backup.csv").write_text("keep\n", encoding="utf-8")
+        (out / "function_index.part-notes.csv").write_text("keep\n", encoding="utf-8")
         res, _ = self.inventory()
         whole = read_csv(out / "function_index.csv")
         res, _ = self.inventory("--rows-per-part", "5")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse((out / "function_index.csv").exists())
-        names = sorted(p.name for p in out.glob("function_index.part*.csv"))
+        names = sorted(p.name for p in out.glob("function_index.part[0-9][0-9].csv"))
         self.assertEqual(names, ["function_index.part01.csv", "function_index.part02.csv", "function_index.part03.csv"])
         parts = [read_csv(out / n) for n in names]
         self.assertEqual([len(p) - 1 for p in parts], [5, 5, 2])
@@ -163,26 +175,37 @@ class InventoryTest(unittest.TestCase):
         self.assertIn("- function_index.part03.csv: 2 rows", res.stdout.splitlines())
         # Only the script's own outputs are replaced in an existing --out.
         self.assertEqual((out / "notes.txt").read_text(encoding="utf-8"), "keep\n")
-        self.assertEqual((out / "function_index_notes.csv").read_text(encoding="utf-8"), "keep\n")
+        for keep in ("function_index_notes.csv", "function_index.part01.backup.csv", "function_index.part-notes.csv"):
+            self.assertEqual((out / keep).read_text(encoding="utf-8"), "keep\n", keep)
 
     def noisy_copy(self):
         """The fixture plus copies of a package where discovery must not look:
         an agent worktree under a hidden dir, vendor/, build/ (which `go list
         ./...` would load), docs/ (for --exclude), and a flag-like file."""
-        root = self.tmp / "mod"
-        shutil.copytree(FIXTURE, root)
+        root = self.copy_fixture()
         for extra in (".claude/worktrees/x/greet", "vendor/example.com/dep", "build/greet", "docs/greet"):
             shutil.copytree(FIXTURE / "greet", root / extra)
         (root / "-notes.txt").write_text("x\n", encoding="utf-8")
         return root
 
+    ARTIFACTS = ("inventory_files.csv", "function_index.csv", "package_index.csv")
+
+    def artifacts(self, out):
+        return {name: read_csv(out / name) for name in self.ARTIFACTS}
+
     def assert_discovery(self, root, git):
-        res, out = self.inventory("--exclude", "docs", root=root)
+        # Separate --out dirs: a shared one would compare the clean run with itself.
+        res, out = self.inventory("--exclude", "docs", root=root, out="noisy")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        clean, clean_out = self.inventory()
-        self.assertEqual(read_csv(out / "inventory_files.csv"), read_csv(clean_out / "inventory_files.csv"))
-        self.assertEqual(read_csv(out / "function_index.csv"), read_csv(clean_out / "function_index.csv"))
-        self.assertEqual(read_csv(out / "package_index.csv"), read_csv(clean_out / "package_index.csv"))
+        _, clean_out = self.inventory(out="clean")
+        self.assertNotEqual(out, clean_out)
+        self.assertEqual(self.artifacts(out), self.artifacts(clean_out))
+        # Without --exclude, docs/greet is a real package: the comparison must see it.
+        res2, unexcluded = self.inventory(root=root, out="unexcluded")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        pkgs = [r[0] for r in read_csv(unexcluded / "package_index.csv")[1:]]
+        self.assertIn("example.com/fixture/docs/greet", pkgs)
+        self.assertNotEqual(self.artifacts(unexcluded), self.artifacts(clean_out))
         lines = res.stdout.splitlines()
         for line in (
             "- hidden: `.claude`",
@@ -207,6 +230,68 @@ class InventoryTest(unittest.TestCase):
         root = self.noisy_copy()
         subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
         self.assert_discovery(root, git=True)
+
+    def test_dependency_errors_exit_1(self):
+        require_tools("go")
+        root = self.copy_fixture()
+        (root / "greet" / "dep.go").write_text('package greet\n\nimport _ "example.org/missing/pkg"\n', encoding="utf-8")
+        # GOPRIVATE/GONOPROXY would send a lookup straight to VCS; the script overrides them.
+        res, _ = self.inventory(root=root, env={"GOPRIVATE": "*", "GONOPROXY": "*", "GOSUMDB": "sum.golang.org"})
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("dependency errors (offline, GOPROXY=off): example.com/fixture/greet: ", res.stdout)
+        self.assertIn("example.org/missing/pkg", res.stdout)
+
+    def test_user_goflags_overridden(self):
+        require_tools("go")
+        root = self.copy_fixture()
+        before = (root / "go.mod").read_bytes()
+        # A user -modfile would make go list fail (or write elsewhere); -mod=mod could rewrite go.mod.
+        for flags in ("-modfile=" + str(self.tmp / "missing.mod"), "-mod=mod"):
+            res, out = self.inventory(root=root, env={"GOFLAGS": flags})
+            self.assertEqual(res.returncode, 0, flags + "\n" + res.stdout + res.stderr)
+            self.assertEqual(len(read_csv(out / "function_index.csv")) - 1, 12)
+        self.assertEqual((root / "go.mod").read_bytes(), before)
+        self.assertFalse((root / "go.sum").exists())
+
+    def test_cross_goos_builds_helper_for_host(self):
+        require_tools("go")
+        host = subprocess.run(["go", "env", "GOHOSTOS"], capture_output=True, text=True).stdout.strip()
+        target = "linux" if host == "windows" else "windows"
+        res, out = self.inventory(env={"GOOS": target, "GOARCH": "amd64", "CGO_ENABLED": "1"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(f"{target}/amd64", res.stdout)
+        self.assertEqual(len(read_csv(out / "function_index.csv")) - 1, 12)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_unreadable_directory_exits_1(self):
+        require_tools("go")
+        root = self.copy_fixture()
+        locked = root / "locked"
+        locked.mkdir()
+        (locked / "notes.txt").write_text("x\n", encoding="utf-8")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        env = {"PATH": os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep)
+                                       if not (Path(p) / "git").exists())}
+        if not env["PATH"] or shutil.which("go", path=env["PATH"]) is None:
+            self.skipTest("cannot hide git while keeping go on PATH")
+        res, _ = self.inventory(root=root, env=env)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("- unreadable directory ", res.stdout)
+        self.assertIn("locked", res.stdout)
+
+    def test_directory_symlink_reported(self):
+        require_tools("go")
+        root = self.copy_fixture()
+        try:
+            os.symlink(str(root / "greet"), str(root / "link"), target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"cannot create a directory symlink: {e}")
+        res, out = self.inventory(root=root)
+        self.assertIn("- symlink: `link`", res.stdout.splitlines(), res.stdout + res.stderr)
+        paths = [r[0] for r in read_csv(out / "inventory_files.csv")[1:]]
+        self.assertFalse(any(p.startswith("link/") for p in paths))
 
     def test_deadcode(self):
         require_tools("go", "deadcode")

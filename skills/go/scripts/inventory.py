@@ -67,17 +67,23 @@ outputs (with --out DIR; each split into NAME.partNN.csv above the row limit):
 
 Discovery: files come from `git ls-files` (honouring .gitignore) or a
 filesystem walk. On top of that, paths with any component that is hidden
-('.'), a Go-ignored tree ('_'-prefixed dir, testdata), a vendored/build tree (node_modules,
-vendor, target, dist, build, __pycache__), starts with '-', matches --exclude,
-or is the --out directory are skipped - files and packages alike - and listed
-in the summary.
+('.'), a Go-ignored tree ('_'-prefixed dir, testdata), a vendored/build tree
+(node_modules, vendor, target, dist, build, __pycache__), starts with '-',
+matches --exclude, or is the --out directory are skipped - files and packages
+alike - and listed in the summary, as are directory symlinks (not followed).
 
-Offline: go runs with GOPROXY=off, GOTOOLCHAIN=local and GOWORK=off (one
-module per run; nested modules are reported, not loaded); missing modules are
-reported as dependency errors, not downloaded. `deadcode` (if on PATH) runs on
-the same absolute package pattern; tests are not used as its roots.
+Offline and read-only: every go command (go list, go run, deadcode) runs with
+GOPROXY=off GOSUMDB=off GONOPROXY= GONOSUMDB= GOPRIVATE= GOTOOLCHAIN=local
+GOWORK=off and GOFLAGS=-mod=readonly, which replaces any user GOFLAGS (so user
+-tags do not apply) and keeps go.mod/go.sum unchanged. Missing modules are
+reported as dependency errors, not downloaded. One module per run: nested
+modules are reported, not loaded. The go/ast helper is built for GOHOSTOS/
+GOHOSTARCH with CGO_ENABLED=0; GOOS/GOARCH still select the package view.
+`deadcode` (if on PATH) runs on the same absolute package pattern; tests are
+not used as its roots.
 
-exit status: 0 ok; 1 ran but packages or files failed to load/parse;
+exit status: 0 ok; 1 ran but packages, dependencies, files or directories
+failed to load, parse or read (all listed under UNREVIEWED/INACCESSIBLE);
 2 usage error; 3 `go` not on PATH.
 """
 
@@ -307,11 +313,17 @@ class Failure(Exception):
 
 def go_env(extra=None):
     env = dict(os.environ)
-    # No module downloads and no toolchain switching: helpers stay offline.
-    env["GOPROXY"] = "off"
-    env["GOTOOLCHAIN"] = "local"
-    # One module at a time: a go.work elsewhere must not widen or redirect it.
-    env["GOWORK"] = "off"
+    env.update(
+        # Offline: no proxy, no direct VCS fetches for private patterns, no
+        # checksum database, no toolchain switching.
+        GOPROXY="off", GOSUMDB="off", GONOPROXY="", GONOSUMDB="", GOPRIVATE="",
+        GOTOOLCHAIN="local",
+        # One module at a time: a go.work elsewhere must not widen or redirect it.
+        GOWORK="off",
+        # Replaces any user GOFLAGS (-mod=mod, -modfile=...): go.mod and go.sum
+        # are never rewritten.
+        GOFLAGS="-mod=readonly",
+    )
     env.update(extra or {})
     return env
 
@@ -409,7 +421,7 @@ def parent(path):
     return d[0] if len(d) == 2 else "."
 
 
-def list_files(root, drop):
+def list_files(root, drop, unreadable):
     """Repository files relative to root that `drop` keeps, and how they were
     found. `drop(path, is_dir)` records and rejects skipped paths."""
     files, source = None, "filesystem walk (no .gitignore)"
@@ -417,22 +429,38 @@ def list_files(root, drop):
     if git:
         res = run([git, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, dict(os.environ))
         if res.returncode == 0:
-            files = {f for f in res.stdout.split("\0") if f and not drop(f) and (root / f).is_file()}
+            files = set()
+            for f in res.stdout.split("\0"):
+                if not f or drop(f):
+                    continue
+                if (root / f).is_file():
+                    files.add(f)
+                elif (root / f).is_symlink():
+                    drop.record("symlink", f)
             source = "git ls-files (tracked + untracked, minus .gitignore)"
     if files is None:
         files = set()
-        for d, dirs, names in os.walk(str(root)):
+        def onerror(err):
+            unreadable.append(f"directory {err.filename}: {err.strerror or err}")
+
+        for d, dirs, names in os.walk(str(root), onerror=onerror):
             base = Path(d).relative_to(root).as_posix()
             base = "" if base == "." else base + "/"
-            dirs[:] = sorted(x for x in dirs if not drop(base + x, True))
+            # Directory symlinks are not followed (os.walk default); say so.
+            links = {x for x in dirs if Path(d, x).is_symlink()}
+            for x in sorted(links):
+                if not drop(base + x, True):
+                    drop.record("symlink", base + x)
+            dirs[:] = sorted(x for x in dirs if x not in links and not drop(base + x, True))
             files.update(base + n for n in names if not drop(base + n))
     return files, source
 
 
-def count_lines(path):
+def count_lines(path, unreadable):
     try:
         data = path.read_bytes()
-    except OSError:
+    except OSError as e:
+        unreadable.append(f"file {path}: {e.strerror or e}")
         return ""
     if b"\0" in data[:8192]:
         return ""
@@ -468,8 +496,11 @@ def func_kind(f, name_pkg, test):
 
 
 def write_parts(out, base, header, rows, per):
-    for old in list(out.glob(base + ".csv")) + list(out.glob(base + ".part*.csv")):
-        old.unlink()
+    # Only this script's own names: <base>.csv and <base>.partNN.csv (digits).
+    own = re.compile(r"^" + re.escape(base) + r"(\.part\d+)?\.csv$")
+    for old in out.iterdir():
+        if own.match(old.name) and old.is_file():
+            old.unlink()
     chunks = [rows[i:i + per] for i in range(0, len(rows), per)] or [[]]
     written = []
     for n, chunk in enumerate(chunks, 1):
@@ -548,7 +579,7 @@ def inventory(go, root, args):
     env = go_env()
     rel = Rel(root)
 
-    res = run([go, "env", "-json", "GOVERSION", "GOOS", "GOARCH", "GOMOD", "GOFLAGS"], root, env)
+    res = run([go, "env", "-json", "GOVERSION", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "GOMOD"], root, env)
     if res.returncode != 0:
         raise Failure("go env failed: " + first_line(res.stderr))
     genv = json.loads(res.stdout)
@@ -558,7 +589,7 @@ def inventory(go, root, args):
         raise Failure(f"no go.mod at or above {root}; run from a module root")
 
     res = run([go, "list", "-e", "-json=Dir,ImportPath,Name,Doc,Module,GoFiles,CgoFiles,TestGoFiles,"
-               "XTestGoFiles,IgnoredGoFiles,Imports,Error,DepsErrors", pattern(root)], root, env)
+               "XTestGoFiles,IgnoredGoFiles,Imports,Error,DepsErrors,Incomplete", pattern(root)], root, env)
     pkgs = decode_stream(res.stdout) if res.stdout.strip() else []
     if res.returncode != 0 and not pkgs:
         raise Failure("go list failed: " + first_line(res.stderr))
@@ -574,6 +605,7 @@ def inventory(go, root, args):
             out_rel = rel(out_dir)
 
     skipped = defaultdict(set)
+    unreadable = []
 
     def drop(path, is_dir=False):
         hit = skip_reason(path, args.exclude, out_rel, is_dir)
@@ -581,7 +613,9 @@ def inventory(go, root, args):
             skipped[hit[0]].add(hit[1])
         return bool(hit)
 
-    files, file_source = list_files(root, drop)
+    drop.record = lambda reason, path: skipped[reason].add(path)
+
+    files, file_source = list_files(root, drop, unreadable)
 
     all_ips = {p["ImportPath"] for p in pkgs}
     pkgs = [p for p in pkgs if not drop(rel(p["Dir"]), True)]
@@ -617,7 +651,9 @@ def inventory(go, root, args):
             Path(tmp, "go.mod").write_text(HELPER_GO_MOD, encoding="utf-8")
             Path(tmp, "main.go").write_text(HELPER_GO, encoding="utf-8")
             payload = json.dumps({"files": [str(root / f) for f in order], "watched": sorted(WATCHED_CALLS)})
-            res = run([go, "run", "."], tmp, go_env({"GOFLAGS": "", "GOWORK": "off"}), stdin=payload)
+            # Build the helper for this machine, whatever GOOS/GOARCH the target view uses.
+            host = {"GOOS": genv.get("GOHOSTOS", ""), "GOARCH": genv.get("GOHOSTARCH", ""), "CGO_ENABLED": "0"}
+            res = run([go, "run", "."], tmp, go_env({k: v for k, v in host.items() if v}), stdin=payload)
         if res.returncode != 0:
             raise Failure("go/ast helper failed: " + first_line(res.stderr))
         for f, info in zip(order, json.loads(res.stdout)):
@@ -712,6 +748,8 @@ def inventory(go, root, args):
             load_errors.append(f"{ip}: {err}")
         if p.get("DepsErrors"):
             dep_errors.append(f"{ip}: {first_line(p['DepsErrors'][0].get('Err', ''))}")
+        elif p.get("Incomplete") and not err:
+            dep_errors.append(f"{ip}: incomplete (go list could not load it fully)")
         c = pkg_funcs[ip]
         package_rows.append([
             ip, p.get("Name", ""), rel(p["Dir"]), "command" if p.get("Name") == "main" else "library",
@@ -737,7 +775,7 @@ def inventory(go, root, args):
         else:
             col, flags = "", []
             kind = name if name in ("go.mod", "go.sum", "go.work", "go.work.sum") else "other"
-        file_rows.append([f, d, kind, col, ";".join(sorted(flags)), count_lines(root / f),
+        file_rows.append([f, d, kind, col, ";".join(sorted(flags)), count_lines(root / f, unreadable),
                           exported_per_file[f] if f in parsed and "test" not in flags else ""])
     dir_rows = [[d, c["files"], c["go"], c["test"], pkg_by_dir.get(d, "")] for d, c in sorted(dir_counts.items())]
 
@@ -770,7 +808,7 @@ def inventory(go, root, args):
     o.append("")
     o.append(f"- root: `{args.root}`; module: `{module or '(none)'}`")
     o.append(f"- toolchain: {genv.get('GOVERSION', '?')} {genv.get('GOOS', '?')}/{genv.get('GOARCH', '?')}"
-             + (f" GOFLAGS={genv['GOFLAGS']}" if genv.get("GOFLAGS") else ""))
+             + " (GOFLAGS=-mod=readonly replaces any user GOFLAGS)")
     o.append(f"- files from: {file_source}")
     o.append("")
     o.append("## Totals")
@@ -820,6 +858,7 @@ def inventory(go, root, args):
     if len(dep_errors) > 10:
         gaps.append(f"... {len(dep_errors) - 10} more packages with dependency errors")
     gaps += [f"parse error: {e}" for e in parse_errors]
+    gaps += [f"unreadable {e}" for e in unreadable]
     o += [f"- {g}" for g in gaps] or ["- none detected by the script"]
     o.append("")
     o.append("## Skipped by discovery rules")
@@ -834,7 +873,7 @@ def inventory(go, root, args):
         o.append(f"## Artifacts in `{args.out}`")
         o += [f"- {name}: {n} rows" for name, n in written]
     print("\n".join(o))
-    return 1 if load_errors or parse_errors else 0
+    return 1 if load_errors or dep_errors or parse_errors or unreadable else 0
 
 
 if __name__ == "__main__":
