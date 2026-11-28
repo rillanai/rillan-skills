@@ -10,9 +10,9 @@ PATH, and flags removed or deprecated apiVersions from a built-in table.
 
 It never contacts a cluster: no `kubectl apply`, no `--dry-run=server`. The
 external tools it drives can still use the network: kubeconform downloads
-remote resources, which is why a target is skipped unless it is proven to reach
-nothing remote (fail closed) or --allow-remote is given.
-unless --allow-remote is given.
+schemas unless --schema-location points at a local copy (or --skip-validation),
+and kustomize fetches remote resources, which is why a target is skipped unless
+it is proven to reach nothing remote (fail closed) or --allow-remote is given.
 
 Run `render_validate.py --help` for options, output and exit codes.
 """
