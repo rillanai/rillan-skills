@@ -8,11 +8,11 @@
 Use this skill when designing validation and test strategy for Helm charts. Focus on linting, rendering, schema validation, manifest assertions, and release regression coverage.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Run `helm lint` and `helm template` directly. A new test or values file is not done until the commands have executed and the output is known.
 - When working with chart-testing, snapshot, or policy tooling (kubeconform, conftest), invoke the tools and report their output rather than describing expected behavior.
-- Issue independent tool calls (multiple render targets, different values profiles) in parallel.
+- Issue independent tool calls (multiple render targets, different values profiles) in parallel when your host supports it; otherwise run them sequentially.
 - Report rendering or lint failures with the exact command and output that produced them.
 
 ## Lint And Render Every Profile

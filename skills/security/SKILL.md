@@ -6,7 +6,7 @@ description: Use to run a focused security review of code, configuration, or inf
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # Security Review Mode
 
 ## Purpose
@@ -21,11 +21,11 @@ Security review is narrower than a deep audit (use `*-audit` for that) and broad
 - When this skill conflicts with casual review behavior, follow this skill.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every finding must be anchored to a tool invocation: the file read, the grep result, the scanner output, the command that surfaced it.
 - Run the scanners that fit the stack (`gosec`, `bandit`, `semgrep`, `trivy`, `trufflehog`, `gitleaks`, `checkov`, `tfsec`, `kubesec`, `kube-score`, `kyverno test`) and treat their output as evidence.
-- Issue independent tool calls (secret scans, dependency scans, config greps, multi-file reads) in parallel.
+- Issue independent tool calls (secret scans, dependency scans, config greps, multi-file reads) in parallel when your host supports it; otherwise run them sequentially.
 - If a check cannot be performed (inaccessible secret store, missing runtime access), record it under `UNREVIEWED` rather than guessing.
 
 ## When To Use
