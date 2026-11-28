@@ -20,11 +20,11 @@ This mode exists because audit work has materially different output constraints,
 - Use this skill phase by phase. Do not treat it as permission to compress the whole audit into one response.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every factual claim in an audit must come from a tool invocation, not inference. Read the file, search the symbol, or run the command before writing the finding.
 - Prefer structural or type-aware tooling (LSP, `analyzer.md`) for references, trait impls, and call graphs; fall back to `cargo expand`, `cargo metadata`, `cargo tree`, and text search when needed.
-- Issue independent tool calls in parallel: inventory scans, symbol lookups, multi-file reads, and dependency-graph queries should be batched.
+- Issue independent tool calls in parallel when your host supports it, otherwise sequentially: inventory scans, symbol lookups, multi-file reads, and dependency-graph queries should be batched.
 - For `unsafe` audits, run `cargo +nightly miri test` (or note it cannot be run and treat that as a gap).
 - For supply-chain audits, run `cargo deny check`, `cargo audit`, and `cargo tree --duplicates`; do not infer from `Cargo.toml` alone.
 - If evidence cannot be gathered, record it under `UNREVIEWED/INACCESSIBLE` rather than guessing.

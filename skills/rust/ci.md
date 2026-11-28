@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust CI Mode
 
 ## Purpose
@@ -15,12 +15,12 @@ This skill is the Rust-specific CI layer. Pair it with `cicd/core.md` for platfo
 - Keep project-specific toolchain preferences (`Justfile` vs. `xtask` vs. `Taskfile.yml`, `cargo-dist` vs. `release-plz` vs. hand-rolled, `cargo-nextest` vs. `cargo test`) in the invoking prompt.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, existing CI workflows, and the repository's tool pins before proposing changes. Rust CI is usually a thin wrapper over project-defined tasks.
 - Run the jobs locally first: `cargo xtask ci`, `just ci`, or the equivalent. A CI change that is never executed locally is a CI change that will fail on the runner.
 - Use `actionlint` / `az pipelines validate` to validate the workflow; use `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo deny check`, `cargo audit` to validate the jobs.
-- Issue independent tool calls (reading workflows, `Cargo.toml` files, `xtask`, `deny.toml`) in parallel.
+- Issue independent tool calls (reading workflows, `Cargo.toml` files, `xtask`, `deny.toml`) in parallel when your host supports it; otherwise run them sequentially.
 
 ## Opinionated Default Toolchain
 This is the default toolchain for a modern Rust project. Substitute only when the project has a clear reason.

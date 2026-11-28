@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust Documentation Mode
 
 ## Purpose
@@ -14,12 +14,12 @@ Apply this skill with:
 This mode is for documentation work that materially changes developer understanding: doc comments, crate-level docs, `cargo doc` output, `mdbook` guides, README files, ADRs, API docs, runbooks, changelogs, and onboarding materials.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the source before documenting it; do not write documentation from memory or assumption.
 - Verify doctests by running `cargo test --doc` — Rust doctests are real tests and will fail CI if they don't compile.
 - Generate and inspect output with `cargo doc --no-deps --document-private-items --open` for local review; `--no-deps` keeps generation fast.
-- Issue independent tool calls (reading multiple files, checking multiple symbols, expanding macros) in parallel.
+- Issue independent tool calls (reading multiple files, checking multiple symbols, expanding macros) in parallel when your host supports it; otherwise run them sequentially.
 - When documenting behavior, cite the file and item path (`crate::module::Item`) you read — do not paraphrase without grounding.
 
 ## When To Use

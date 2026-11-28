@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust Test Mode
 
 ## Purpose
@@ -14,11 +14,11 @@ Apply this skill with:
 This mode exists because test work has its own decision rules, fixtures, async patterns, property-test tradeoffs, and failure modes — particularly around `unsafe`, async cancellation, and feature-flag matrices.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Run the tests you write. A new or updated test is not done until `cargo test` (or `cargo nextest run`) has executed it and the result is known.
 - Use structural tools (`analyzer.md`) to locate the code under test and its callers; do not guess at signatures, lifetimes, or coverage.
-- Issue independent tool calls (test discovery, coverage reads, symbol lookups) in parallel.
+- Issue independent tool calls (test discovery, coverage reads, symbol lookups) in parallel when your host supports it; otherwise run them sequentially.
 - Report flaky, timing-sensitive, or feature-gated failures with the exact command and output that produced them, not paraphrased.
 
 ## When To Use

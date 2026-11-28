@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust Engineering Policy
 
 ## Purpose
@@ -16,10 +16,10 @@ This skill is the standards layer for Rust tasks. It defines coding rules, archi
 - When this skill conflicts with casual convenience, follow this skill.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Invoke tools to check standards against real code; do not apply rules from memory to code you have not read.
-- Issue independent tool calls in parallel rather than sequentially.
+- Issue independent tool calls in parallel when your host supports it; otherwise run them sequentially.
 - Verify claims about API shape, lifetimes, trait bounds, or boundaries against the current source before asserting them.
 
 ## Core Principles

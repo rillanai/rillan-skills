@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust Migration Mode
 
 ## Purpose
@@ -14,11 +14,11 @@ Apply this skill with:
 This mode exists for migrations that materially change toolchain, edition, MSRV, async runtime, dependencies, framework, workspace shape, schema, or public API and therefore require explicit impact analysis, sequencing, and rollback planning.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Use tools to inventory call sites, trait impls, feature flags, and schema references before proposing a migration plan — do not estimate blast radius from memory.
 - Use `cargo tree`, `cargo metadata`, and `analyzer.md` references to map dependency and consumer surface; `rg` for textual sweeps.
-- Issue independent tool calls (listing affected crates, reading `Cargo.toml`, checking CI, scanning features) in parallel.
+- Issue independent tool calls (listing affected crates, reading `Cargo.toml`, checking CI, scanning features) in parallel when your host supports it; otherwise run them sequentially.
 - Run `cargo check`, `cargo test`, `cargo clippy`, and `cargo fmt --check` after each migration step and report actual output, not expected output.
 - For dependency upgrades, read the changelog of every intermediate version, not just the target.
 - For edition upgrades, run `cargo fix --edition` and read every change before committing it.
