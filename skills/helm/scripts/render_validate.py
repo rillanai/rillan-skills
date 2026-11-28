@@ -10,11 +10,17 @@ coverage: every chart x every profile, not a hand-picked sample.
 
 Profiles per chart, in order:
   default            chart defaults (no -f)
-  values-*.yaml      every values*.yaml / values*.yml beside Chart.yaml
-                     (values.yaml itself is the default and is not repeated)
-  ci/<file>          every .yaml / .yml file in the chart's ci/ directory
+  values-<x>         every values*.yaml / values*.yml beside Chart.yaml except
+                     the literal values.yaml (Helm's implicit defaults)
+  ci/<x>             every .yaml / .yml file in the chart's ci/ directory
                      (the chart-testing convention)
-  extra/<file>       every --values file passed on the command line
+  extra/<x>          every --values file passed on the command line
+
+A profile is named by its file stem. When two stems collide (values-prod.yaml
+and values-prod.yml, or two --values files both called values.yaml), the
+colliding profiles are named by full file name instead, and if that still
+collides a short hash of the resolved path is appended (name~1a2b3c4d), so
+every profile, and every --out file, is distinct.
 
 The script never contacts a cluster (no install, upgrade or --dry-run=server)
 and never modifies a chart. Works with Helm 3 and Helm 4 command lines.
@@ -22,6 +28,7 @@ and never modifies a chart. Works with Helm 3 and Helm 4 command lines.
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -34,28 +41,46 @@ from pathlib import Path
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_NO_TOOL = 0, 1, 2, 3
 # Helm's release-name rule (DNS-1123 label, at most 53 characters).
 RELEASE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-# Vendored, build and Go-ignored trees skipped by default (plus any name
-# starting with ".", "_" or "-").
+# Vendored, build and Go-ignored trees skipped by default (plus any directory
+# name starting with ".", "_" or "-").
 SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
 YAML_SUFFIXES = (".yaml", ".yml")
+SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+EXACT_VERSION = re.compile(rf"^v?(?P<v>{SEMVER})$")
+ARCHIVE = re.compile(rf"^(?P<name>.+?)-(?P<version>{SEMVER})\.tgz$")
 
 EPILOG = """\
 output:
   A table on stdout, one row per chart and profile, sorted by chart then
   profile: CHART PROFILE LINT RENDER RESOURCES VALIDATE. Status values are
-  ok, fail, skipped. Failure details (command and helm/kubeconform output)
-  follow the table. --json prints the same data as a JSON document instead:
+  ok, fail, skipped. Notes (including UNREVIEWED items), skipped and
+  inaccessible directories, and failure details (command and helm/kubeconform
+  output) follow the table. --json prints the same data as a JSON document:
   {"helm": ..., "kubeconform": ..., "skipped": [{"path", "reason"}],
+  "inaccessible": [{"path", "reason"}],
   "charts": [{"chart", "path", "schema", "dependencies", "notes",
   "profiles": [{"profile", "values", "lint", "render", "resources", "kinds",
   "validate", "out", "errors"}]}]}.
 
   Discovery never descends into hidden directories (".*", e.g. .git and
-  agent worktrees under .claude/), names starting with "_" or "-" (a "-"
-  path could be parsed as a flag), node_modules, vendor, target, dist,
-  build, __pycache__, testdata, or any --exclude match. Every pruned
-  directory is listed with its reason ("skipped:" lines; "skipped" in
-  --json). Every path handed to helm is absolute.
+  agent worktrees under .claude/), directory names starting with "_" or "-"
+  (a "-" path could be parsed as a flag), node_modules, vendor, target, dist,
+  build, __pycache__, testdata, directory symlinks, or any --exclude match.
+  Every pruned directory is listed with its reason ("skipped:" lines;
+  "skipped" in --json). A directory that cannot be read is listed as
+  UNREVIEWED/INACCESSIBLE and makes the run exit 1. Every path handed to helm
+  is absolute.
+
+dependencies:
+  Dependencies are read from Chart.yaml (or a v1 requirements.yaml) with a
+  line parser. A dependency counts as present when charts/ holds
+  <name>-<version>.tgz or an unpacked chart with that name; an exact SemVer
+  version must match, a range is accepted for any version (INFERENCE). A
+  flow-style list (dependencies: [...]) or an entry without a name is not
+  parsed: the chart is noted UNREVIEWED for the dependency check and helm
+  itself reports anything missing. file:// dependencies are copied with
+  their relative layout for --dependency-build; one that resolves outside
+  --root is reported UNREVIEWED and the build is skipped.
 
 network:
   The script itself never uses the network. --dependency-build runs
@@ -67,7 +92,8 @@ network:
 
 exit codes:
   0  every lint, render and validation passed (skipped validation is not a failure)
-  1  at least one lint, render or validation failure, or missing dependencies
+  1  at least one lint, render or validation failure, missing dependencies,
+     an --out collision, or an inaccessible directory
   2  usage error (including: no Chart.yaml found under --root)
   3  helm is not on PATH
 """
@@ -77,7 +103,7 @@ exit codes:
 # Discovery (no external tools needed)
 # --------------------------------------------------------------------------
 
-def skip_reason(name, rel, excludes):
+def skip_reason(name, rel, excludes, is_link=False):
     """Why discovery should not descend into a directory, or None."""
     if name.startswith("-"):
         return "name starts with '-' (could be read as a flag)"
@@ -90,31 +116,51 @@ def skip_reason(name, rel, excludes):
             return f"--exclude {pattern}"
     if name in SKIP_DIRS:
         return "vendored/build tree"
+    if is_link:
+        return "symlink"
     return None
 
 
-def find_charts(root, include_subcharts=False, skipped=None, excludes=()):
+def _has_unpacked_chart(path):
+    try:
+        return any((path / e / "Chart.yaml").is_file() for e in os.listdir(path))
+    except OSError:
+        return False
+
+
+def find_charts(root, include_subcharts=False, skipped=None, excludes=(), inaccessible=None):
     """Return sorted chart directories under root.
 
     Directories are pruned (never descended into) when skip_reason() says so:
     hidden (".*", which covers .git and agent worktrees under .claude/), names
     starting with "_" or "-", node_modules/vendor/target/dist/build/
-    __pycache__/testdata, and any --exclude glob matched against the path
-    relative to root. Vendored charts/*.tgz archives are files and never charts.
-    Unpacked subcharts under a chart's charts/ directory are included only
-    when include_subcharts is true. Each pruned directory is appended to
-    `skipped` as (relative path, reason).
+    __pycache__/testdata, directory symlinks, and any --exclude glob matched
+    against the path relative to root. Vendored charts/*.tgz archives are
+    files and never charts. Unpacked subcharts under a chart's charts/
+    directory are included only when include_subcharts is true. Each pruned
+    directory is appended to `skipped` as (relative path, reason); each
+    directory that cannot be listed is appended to `inaccessible`.
     """
     root = Path(root)
+
+    def onerror(err):
+        if inaccessible is not None:
+            where = Path(err.filename) if err.filename else root
+            try:
+                rel = where.relative_to(root).as_posix()
+            except ValueError:
+                rel = where.as_posix()
+            inaccessible.append((rel, f"cannot read directory: {err.strerror or err}"))
+
     found = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         here = Path(dirpath)
         keep = []
         for d in sorted(dirnames):
             rel = (here / d).relative_to(root).as_posix()
-            reason = skip_reason(d, rel, excludes)
+            reason = skip_reason(d, rel, excludes, (here / d).is_symlink())
             if reason is None and d == "charts" and "Chart.yaml" in filenames and not include_subcharts:
-                if any((here / d / e / "Chart.yaml").is_file() for e in os.listdir(here / d)):
+                if _has_unpacked_chart(here / d):
                     reason = "subcharts (use --include-subcharts)"
                 else:
                     continue  # only vendored archives: nothing to report
@@ -127,6 +173,8 @@ def find_charts(root, include_subcharts=False, skipped=None, excludes=()):
             found.append(here)
     if skipped is not None:
         skipped.sort()
+    if inaccessible is not None:
+        inaccessible.sort()
     return sorted(found, key=lambda p: p.as_posix())
 
 
@@ -136,27 +184,49 @@ def chart_label(chart, root):
     return Path(root).resolve().name if rel == "." else rel
 
 
+def _short_hash(path):
+    return hashlib.sha1(str(Path(path).resolve()).encode("utf-8")).hexdigest()[:8]
+
+
+def _dedupe_names(entries):
+    """entries: [(group, path)] -> [(profile_id, path)] with ids unique
+    (case-insensitively, so --out files cannot collide on Windows/macOS)."""
+    levels = [
+        lambda g, p: g + p.stem,
+        lambda g, p: g + p.name,
+        lambda g, p: g + p.name + "~" + _short_hash(p),
+    ]
+    ids = [levels[0](g, p) for g, p in entries]
+    for level in levels[1:]:
+        counts = {}
+        for i in ids:
+            counts[i.casefold()] = counts.get(i.casefold(), 0) + 1
+        clash = {k for k, n in counts.items() if n > 1}
+        if not clash:
+            break
+        ids = [level(g, p) if i.casefold() in clash else i for i, (g, p) in zip(ids, entries)]
+    return list(zip(ids, (p for _, p in entries)))
+
+
 def discover_profiles(chart, extra_values=()):
-    """Return [(profile_name, values_path_or_None)] for a chart."""
+    """Return [(profile_id, values_path_or_None)] for a chart; ids are unique."""
     chart = Path(chart)
-    profiles = [("default", None)]
-    beside = []
-    for f in chart.iterdir():
-        if not f.is_file() or not f.name.startswith("values") or f.suffix not in YAML_SUFFIXES:
-            continue
-        if f.stem == "values":
-            continue  # the chart's own defaults
-        beside.append((f.stem, f))
-    profiles += sorted(beside)
+    entries = []
+    entries += sorted(
+        ("", f) for f in chart.iterdir()
+        if f.is_file() and f.name.startswith("values") and f.suffix in YAML_SUFFIXES
+        and f.name != "values.yaml"  # Helm's implicit defaults; values.yml is a real profile
+    )
     ci = chart / "ci"
     if ci.is_dir():
-        profiles += sorted(
-            ("ci/" + f.stem, f) for f in ci.iterdir() if f.is_file() and f.suffix in YAML_SUFFIXES
-        )
+        entries += sorted(("ci/", f) for f in ci.iterdir() if f.is_file() and f.suffix in YAML_SUFFIXES)
+    seen = set()
     for v in extra_values:
-        v = Path(v)
-        profiles.append(("extra/" + v.stem, v))
-    return profiles
+        key = str(Path(v).resolve())
+        if key not in seen:
+            seen.add(key)
+            entries.append(("extra/", Path(v)))
+    return [("default", None)] + _dedupe_names(entries)
 
 
 def _strip(value):
@@ -164,44 +234,131 @@ def _strip(value):
     return value.strip("'\"")
 
 
-def declared_dependencies(chart):
-    """Names (alias-free) of dependencies declared in Chart.yaml or, for
-    apiVersion v1 charts, requirements.yaml. Minimal line parser, no PyYAML."""
+def _top_level(text, key):
+    """Value of a top-level `key:` line, or None."""
+    for line in text.splitlines():
+        if line.startswith(key + ":"):
+            return _strip(line[len(key) + 1:])
+    return None
+
+
+def parse_dependencies(chart):
+    """Return (deps, unreviewed) for a chart.
+
+    deps: [{"name", "version", "repository", "alias"}] from Chart.yaml or a v1
+    requirements.yaml, read with a block-style line parser (no PyYAML).
+    unreviewed: None, or why the list could not be read exactly (flow-style
+    YAML, an entry without a name, an unreadable file). Never guesses."""
     chart = Path(chart)
-    names = []
+    deps, problems = [], []
     for fname in ("Chart.yaml", "requirements.yaml"):
         f = chart / fname
         if not f.is_file():
             continue
-        in_deps = False
-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            problems.append(f"cannot read {fname}: {e.strerror or e}")
+            continue
+        in_deps, item_indent, key_indent, cur = False, None, None, None
+        for raw in text.splitlines():
+            line = raw.rstrip()
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            if not line[0].isspace() and not line.startswith("-"):
-                in_deps = line.split(":", 1)[0].strip() == "dependencies"
+            indent = len(line) - len(line.lstrip(" "))
+            stripped = line[indent:]
+            if indent == 0 and not stripped.startswith("-"):
+                key, _, rest = stripped.partition(":")
+                in_deps = key.strip() == "dependencies"
+                item_indent = key_indent = cur = None
+                rest = _strip(rest)
+                if in_deps and rest not in ("", "[]", "null", "~"):
+                    problems.append(f"{fname}: flow-style dependencies list is not parsed")
                 continue
-            if in_deps:
-                m = re.match(r"^\s*-?\s*name:\s*(.+)$", line)
-                if m:
-                    names.append(_strip(m.group(1)))
-    return names
+            if not in_deps:
+                continue
+            if stripped.startswith("-") and (item_indent is None or indent == item_indent):
+                item_indent = indent
+                body = stripped[1:].lstrip(" ")
+                cur = {"name": None, "version": None, "repository": None, "alias": None}
+                deps.append(cur)
+                key_indent = indent + len(stripped) - len(body) if body else None
+                if body.startswith("{"):
+                    problems.append(f"{fname}: flow-style dependency entry is not parsed")
+                    continue
+                stripped = body
+            elif cur is None or indent <= item_indent:
+                continue
+            else:
+                if key_indent is None:
+                    key_indent = indent
+                if indent != key_indent:
+                    continue  # nested under a key (import-values, tags, ...)
+            m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+            if m and m.group(1) in cur:
+                cur[m.group(1)] = _strip(m.group(2)) or None
+    for d in deps:
+        if not d["name"] and not any("flow-style" in p for p in problems):
+            problems.append("dependency entry without a name")
+    deps = [d for d in deps if d["name"]]
+    return deps, ("; ".join(problems) or None)
 
 
-def missing_dependencies(chart):
-    """Declared dependencies with neither charts/<name>-<version>.tgz nor an
-    unpacked charts/<name>/ chart."""
+def installed_charts(chart):
+    """[(name, version)] of charts present in <chart>/charts: archives named
+    <name>-<SemVer>.tgz and unpacked charts (name/version from Chart.yaml)."""
     charts_dir = Path(chart) / "charts"
-    dirs, archives = set(), []
-    if charts_dir.is_dir():
-        for p in charts_dir.iterdir():
-            if p.is_dir() and (p / "Chart.yaml").is_file():
-                dirs.add(p.name)
-            elif p.is_file() and p.name.endswith(".tgz"):
-                archives.append(p.name)
-    return sorted({
-        name for name in declared_dependencies(chart)
-        if name not in dirs and not any(a.startswith(name + "-") for a in archives)
-    })
+    out = []
+    if not charts_dir.is_dir():
+        return out
+    for p in sorted(charts_dir.iterdir()):
+        if p.is_file():
+            m = ARCHIVE.match(p.name)
+            if m:
+                out.append((m.group("name"), m.group("version")))
+        elif (p / "Chart.yaml").is_file():
+            try:
+                text = (p / "Chart.yaml").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            out.append((_top_level(text, "name") or p.name, _top_level(text, "version")))
+    return out
+
+
+def missing_dependencies(chart, deps=None):
+    """Declared dependencies not present in charts/, matched exactly by name,
+    and by version when the declared version is an exact SemVer."""
+    if deps is None:
+        deps, _ = parse_dependencies(chart)
+    have = installed_charts(chart)
+    missing = set()
+    for d in deps:
+        m = EXACT_VERSION.match(d["version"] or "")
+        want = m.group("v") if m else None
+        if not any(n == d["name"] and (want is None or v == want) for n, v in have):
+            missing.add(d["name"] + (f"@{want}" if want else ""))
+    return sorted(missing)
+
+
+def local_dependency_dirs(chart, root):
+    """Resolved directories of file:// dependencies, transitively.
+    Returns (dirs, outside) where outside lists file:// targets not under root."""
+    root = Path(root).resolve()
+    todo, seen, outside = [Path(chart).resolve()], set(), []
+    while todo:
+        cur = todo.pop()
+        deps, _ = parse_dependencies(cur)
+        for d in deps:
+            repo = d["repository"] or ""
+            if not repo.startswith("file://"):
+                continue
+            target = (cur / repo[len("file://"):]).resolve()
+            if target != root and root not in target.parents:
+                outside.append(f"{d['name']} ({repo})")
+            elif target not in seen:
+                seen.add(target)
+                todo.append(target)
+    return sorted(seen), sorted(set(outside))
 
 
 def summarize_manifests(stream):
@@ -263,37 +420,58 @@ def validate(stream, kubeconform, args):
     return ok, " ".join(cmd), detail
 
 
-def process_chart(chart, root, helm, kubeconform, args, workdir):
+def build_dependencies(chart, root, helm, workdir, notes):
+    """Run `helm dependency build` on a temporary copy of the chart (plus its
+    file:// dependencies, keeping their layout relative to root). Returns
+    (target, error)."""
+    chart = Path(chart).resolve()
+    base = Path(root).resolve()
+    locals_, outside = local_dependency_dirs(chart, base)
+    if outside:
+        return None, ("UNREVIEWED: file:// dependencies outside --root, build skipped: "
+                      + ", ".join(outside))
+    tmp = Path(tempfile.mkdtemp(prefix="chart-", dir=workdir)).resolve()
+    for src in [chart] + locals_:
+        shutil.copytree(src, tmp / src.relative_to(base), ignore=shutil.ignore_patterns(".git"),
+                        symlinks=True, dirs_exist_ok=True)
+    copy = tmp / chart.relative_to(base)
+    cmd = [helm, "dependency", "build", str(copy)]
+    rc, out, err = run(cmd)
+    if rc != 0:
+        return None, f"$ {' '.join(cmd)}\n{(err or out).strip()}"
+    notes.append("dependencies built on a temporary copy (network)"
+                 + (f"; local file:// charts copied: {len(locals_)}" if locals_ else ""))
+    return copy, None
+
+
+def process_chart(chart, root, helm, kubeconform, args, workdir, written):
     label = chart_label(chart, root)
     schema = (Path(chart) / "values.schema.json").is_file()
+    deps, unreviewed = parse_dependencies(chart)
     result = {
         "chart": label,
         "path": Path(chart).as_posix(),
         "schema": schema,
-        "dependencies": declared_dependencies(chart),
+        "dependencies": deps,
         "notes": [],
         "profiles": [],
     }
     if schema:
         result["notes"].append("values.schema.json present: helm lint and helm template enforce it")
+    if unreviewed:
+        result["notes"].append(
+            f"UNREVIEWED: dependency check not performed ({unreviewed}); helm reports anything missing"
+        )
 
     # Absolute paths for every chart argument: none can then start with "-".
     target = Path(chart).resolve()
-    missing = missing_dependencies(chart)
+    missing = missing_dependencies(chart, deps)
     dep_error = None
-    if missing:
+    if missing or (unreviewed and args.dependency_build):
         if args.dependency_build:
-            copy = Path(workdir).resolve() / re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-            shutil.copytree(chart, copy, ignore=shutil.ignore_patterns(".git"))
-            cmd = [helm, "dependency", "build", str(copy)]
-            rc, out, err = run(cmd)
-            if rc == 0:
-                target = copy
-                result["notes"].append(
-                    "dependencies built on a temporary copy (network): " + ", ".join(missing)
-                )
-            else:
-                dep_error = f"$ {' '.join(cmd)}\n{(err or out).strip()}"
+            built, dep_error = build_dependencies(chart, root, helm, workdir, result["notes"])
+            if built:
+                target = built
         else:
             dep_error = (
                 "dependencies declared but missing from charts/: " + ", ".join(missing)
@@ -341,9 +519,17 @@ def process_chart(chart, root, helm, kubeconform, args, workdir):
 
         if args.out:
             dest = Path(args.out) / label / (name + ".yaml")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(stream, encoding="utf-8")
-            row["out"] = dest.as_posix()
+            key = str(dest.resolve()).casefold()
+            if key in written:
+                row["errors"].append(
+                    f"--out collision: {dest.as_posix()} was already written by "
+                    f"{written[key]}; not overwritten"
+                )
+            else:
+                written[key] = f"{label} [{name}]"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(stream, encoding="utf-8")
+                row["out"] = dest.as_posix()
 
         if kubeconform and not args.no_validate:
             ok, vcmd, detail = validate(stream, kubeconform, args)
@@ -354,8 +540,8 @@ def process_chart(chart, root, helm, kubeconform, args, workdir):
 
 
 def failed(report):
-    return any(
-        "fail" in (p["lint"], p["render"], p["validate"])
+    return bool(report["inaccessible"]) or any(
+        "fail" in (p["lint"], p["render"], p["validate"]) or p["errors"]
         for c in report["charts"]
         for p in c["profiles"]
     )
@@ -377,6 +563,8 @@ def print_table(report, out):
     out.write(f"kubeconform: {report['kubeconform'] or 'not run (validation skipped)'}\n")
     for s in report["skipped"]:
         out.write(f"skipped: {s['path']}: {s['reason']}\n")
+    for s in report["inaccessible"]:
+        out.write(f"UNREVIEWED/INACCESSIBLE: {s['path']}: {s['reason']}\n")
     for c in report["charts"]:
         for n in c["notes"]:
             out.write(f"note: {c['chart']}: {n}\n")
@@ -406,8 +594,9 @@ def build_parser():
                         "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$, at most 53 chars (default: release)")
     p.add_argument("--strict", action="store_true", help="pass --strict to helm lint (warnings fail)")
     p.add_argument("--dependency-build", action="store_true",
-                   help="when declared dependencies are missing from charts/, run `helm dependency "
-                        "build` on a temporary copy of the chart. NETWORKED: the only step that is")
+                   help="when declared dependencies are missing from charts/ (or cannot be "
+                        "parsed), run `helm dependency build` on a temporary copy of the chart "
+                        "and its file:// dependencies. NETWORKED: the only step that is")
     p.add_argument("--kubernetes-version", metavar="X.Y.Z",
                    help="passed to kubeconform -kubernetes-version and helm template --kube-version")
     p.add_argument("--schema-location", action="append", metavar="LOC",
@@ -416,7 +605,9 @@ def build_parser():
     p.add_argument("--ignore-missing-schemas", action="store_true",
                    help="pass -ignore-missing-schemas to kubeconform (e.g. for CRDs)")
     p.add_argument("--no-validate", action="store_true", help="skip kubeconform even if it is on PATH")
-    p.add_argument("--out", metavar="DIR", help="write each rendered stream to DIR/<chart>/<profile>.yaml")
+    p.add_argument("--out", metavar="DIR",
+                   help="write each rendered stream to DIR/<chart>/<profile>.yaml (created if "
+                        "missing; only those files are written, nothing is deleted)")
     p.add_argument("--json", action="store_true", help="print a JSON report instead of the table")
     return p
 
@@ -434,13 +625,15 @@ def main(argv=None):
         if not Path(v).is_file():
             parser.error(f"--values {v!r} is not a file")
 
-    skipped = []
-    charts = find_charts(root, args.include_subcharts, skipped, args.exclude)
+    skipped, inaccessible = [], []
+    charts = find_charts(root, args.include_subcharts, skipped, args.exclude, inaccessible)
     if not charts:
         for path, reason in skipped:
             print(f"skipped: {path}: {reason}", file=sys.stderr)
+        for path, reason in inaccessible:
+            print(f"UNREVIEWED/INACCESSIBLE: {path}: {reason}", file=sys.stderr)
         print(f"no charts (Chart.yaml) found under {root}", file=sys.stderr)
-        return EXIT_USAGE
+        return EXIT_FAIL if inaccessible else EXIT_USAGE
 
     helm = shutil.which("helm")
     if helm is None:
@@ -452,11 +645,18 @@ def main(argv=None):
         "helm": tool_version([helm, "version", "--short"]),
         "kubeconform": tool_version([kubeconform, "-v"]) if kubeconform else None,
         "skipped": [{"path": path, "reason": reason} for path, reason in skipped],
+        "inaccessible": [{"path": path, "reason": reason} for path, reason in inaccessible],
         "charts": [],
     }
+    written = {}
     with tempfile.TemporaryDirectory(prefix="render-validate-") as work:
         for chart in charts:
-            report["charts"].append(process_chart(chart, root, helm, kubeconform, args, work))
+            try:
+                report["charts"].append(
+                    process_chart(chart, root, helm, kubeconform, args, work, written))
+            except OSError as e:
+                report["inaccessible"].append(
+                    {"path": chart_label(chart, root), "reason": f"cannot read chart: {e}"})
 
     if args.json:
         json.dump(report, sys.stdout, indent=2, sort_keys=True)

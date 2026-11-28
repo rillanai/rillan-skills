@@ -107,9 +107,31 @@ class Discovery(unittest.TestCase):
             write(chart / f)
         extra = self.tmp / "extra.yaml"
         write(extra)
-        names = [n for n, _ in rv.discover_profiles(chart, [extra])]
+        names = [n for n, _ in rv.discover_profiles(chart, [extra, extra])]
         self.assertEqual(names, ["default", "values-prod", "values.dev", "ci/a-values", "ci/b", "extra/extra"])
         self.assertIsNone(rv.discover_profiles(chart)[0][1])
+
+    def test_values_yml_is_a_profile(self):
+        # Only the literal values.yaml is Helm's implicit defaults file.
+        chart = self.tmp / "c"
+        for f in ("Chart.yaml", "values.yaml", "values.yml"):
+            write(chart / f)
+        self.assertEqual([n for n, _ in rv.discover_profiles(chart)], ["default", "values"])
+
+    def test_profile_ids_never_collide(self):
+        chart = self.tmp / "c"
+        for f in ("Chart.yaml", "values-prod.yaml", "values-prod.yml", "values-dev.yaml"):
+            write(chart / f)
+        dev, prod = self.tmp / "env/dev/values.yaml", self.tmp / "env/prod/values.yaml"
+        write(dev)
+        write(prod)
+        profiles = rv.discover_profiles(chart, [dev, prod])
+        names = [n for n, _ in profiles]
+        self.assertEqual(names[:4], ["default", "values-dev", "values-prod.yaml", "values-prod.yml"])
+        self.assertTrue(names[4].startswith("extra/values.yaml~"), names)
+        self.assertTrue(names[5].startswith("extra/values.yaml~"), names)
+        self.assertEqual(len({n.casefold() for n in names}), len(names))
+        self.assertEqual(profiles[4][1], dev)
 
     def test_dependencies(self):
         chart = self.tmp / "c"
@@ -117,14 +139,84 @@ class Discovery(unittest.TestCase):
             "apiVersion: v2\nname: c\nversion: 0.1.0\n"
             "dependencies:\n"
             "  - name: redis\n    version: 1.x\n    repository: oci://example.invalid/charts\n"
+            "    import-values:\n      - name: nested-not-a-dependency\n"
             "  - name: common\n    version: 2.x\n"
             "  - version: 3.x\n    name: \"postgresql\"  # comment\n"
             "maintainers:\n  - name: someone\n"
         ))
-        self.assertEqual(rv.declared_dependencies(chart), ["redis", "common", "postgresql"])
+        deps, unreviewed = rv.parse_dependencies(chart)
+        self.assertIsNone(unreviewed)
+        self.assertEqual([d["name"] for d in deps], ["redis", "common", "postgresql"])
         write(chart / "charts/redis-1.2.3.tgz")
-        write(chart / "charts/common/Chart.yaml", "name: common\n")
+        write(chart / "charts/common/Chart.yaml", "name: common\nversion: 2.0.0\n")
         self.assertEqual(rv.missing_dependencies(chart), ["postgresql"])
+
+    def test_flow_style_dependencies_unreviewed(self):
+        chart = self.tmp / "c"
+        write(chart / "Chart.yaml", (
+            "apiVersion: v2\nname: c\nversion: 0.1.0\n"
+            'dependencies: [{name: redis, version: "1.0.0", repository: "file://../redis"}]\n'
+        ))
+        deps, unreviewed = rv.parse_dependencies(chart)
+        self.assertEqual(deps, [])
+        self.assertIn("flow-style", unreviewed)
+        write(chart / "Chart.yaml", "apiVersion: v2\nname: c\ndependencies:\n  - {name: redis}\n")
+        self.assertIn("flow-style", rv.parse_dependencies(chart)[1])
+        write(chart / "Chart.yaml", "apiVersion: v2\nname: c\ndependencies: []\n")
+        self.assertEqual(rv.parse_dependencies(chart), ([], None))
+
+    def test_archive_matching_is_exact(self):
+        chart = self.tmp / "c"
+        write(chart / "Chart.yaml", (
+            "apiVersion: v2\nname: c\nversion: 0.1.0\ndependencies:\n"
+            "  - name: redis\n    version: 1.0.0\n"
+            "  - name: pg\n    version: \"2.0.0\"\n"
+            "  - name: kafka\n    version: ^3.0.0\n"
+        ))
+        write(chart / "charts/redis-ha-1.0.0.tgz")   # different chart, same prefix
+        write(chart / "charts/pg-2.1.0.tgz")         # wrong exact version
+        write(chart / "charts/kafka-3.4.1-rc.1.tgz")  # range: any version accepted
+        self.assertEqual(rv.installed_charts(chart),
+                         [("kafka", "3.4.1-rc.1"), ("pg", "2.1.0"), ("redis-ha", "1.0.0")])
+        self.assertEqual(rv.missing_dependencies(chart), ["pg@2.0.0", "redis@1.0.0"])
+
+    def test_local_dependency_dirs(self):
+        root = self.tmp
+        write(root / "libs/common/Chart.yaml", (
+            "apiVersion: v2\nname: common\nversion: 0.1.0\ndependencies:\n"
+            "  - name: base\n    version: 0.1.0\n    repository: file://../base\n"))
+        write(root / "libs/base/Chart.yaml", "apiVersion: v2\nname: base\nversion: 0.1.0\n")
+        write(root / "apps/web/Chart.yaml", (
+            "apiVersion: v2\nname: web\nversion: 0.1.0\ndependencies:\n"
+            "  - name: common\n    version: 0.1.0\n    repository: file://../../libs/common\n"
+            "  - name: ext\n    version: 0.1.0\n    repository: file://../../../outside\n"))
+        dirs, outside = rv.local_dependency_dirs(root / "apps/web", root)
+        self.assertEqual(dirs, sorted([(root / "libs/base").resolve(), (root / "libs/common").resolve()]))
+        self.assertEqual(outside, ["ext (file://../../../outside)"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_unreadable_directory_reported(self):
+        write(self.tmp / "ok/Chart.yaml", "name: ok\n")
+        locked = self.tmp / "locked"
+        write(locked / "inner/Chart.yaml", "name: hidden\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        inaccessible = []
+        charts = rv.find_charts(self.tmp, inaccessible=inaccessible)
+        self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["ok"])
+        self.assertEqual([p for p, _ in inaccessible], ["locked"])
+
+    def test_symlinked_directory_skipped(self):
+        write(self.tmp / "real/app/Chart.yaml", "name: app\n")
+        try:
+            (self.tmp / "link").symlink_to(self.tmp / "real", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create directory symlinks here")
+        skipped = []
+        charts = rv.find_charts(self.tmp, skipped=skipped)
+        self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["real/app"])
+        self.assertEqual(skipped, [("link", "symlink")])
 
     def test_summarize_manifests(self):
         stream = (
@@ -267,6 +359,79 @@ class Render(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertTrue(any("redis" in n and "--dependency-build" in n for n in report["charts"][0]["notes"]))
             self.assertFalse((chart / "charts").exists())
+
+    def _local_dep_repo(self, tmp):
+        """common/ library-ish chart plus two consumers whose sanitized labels
+        would clash (deploy/app vs deploy_app), both depending on it via file://."""
+        root = Path(tmp) / "repo"
+        shutil.copytree(FIXTURES / "good", root / "common")
+        for rel, ref in (("deploy/app", "file://../../common"), ("deploy_app", "file://../common")):
+            shutil.copytree(FIXTURES / "good", root / rel)
+            with open(root / rel / "Chart.yaml", "a", encoding="utf-8") as f:
+                f.write(f"dependencies:\n  - name: good\n    version: 0.1.0\n    repository: {ref}\n    alias: common\n")
+        return root
+
+    def test_dependency_build_file_deps_per_chart_tempdir(self):
+        # file:// dependencies build offline, so this exercises --dependency-build safely.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._local_dep_repo(tmp)
+            res, report = self.run_json("--root", root, "--dependency-build")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            r = rows(report)
+            for chart in ("deploy/app", "deploy_app"):
+                self.assertEqual(r[(chart, "default")]["render"], "ok")
+                # good (2 resources) + the aliased dependency (2 resources)
+                self.assertEqual(r[(chart, "default")]["resources"], 4)
+            for chart in ("deploy/app", "deploy_app"):
+                self.assertFalse((root / chart / "charts").exists(), "chart was modified")
+                self.assertFalse((root / chart / "Chart.lock").exists(), "chart was modified")
+
+    def test_dependency_outside_root_unreviewed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            shutil.copytree(FIXTURES / "good", Path(tmp) / "outside")
+            shutil.copytree(FIXTURES / "good", root / "app")
+            with open(root / "app/Chart.yaml", "a", encoding="utf-8") as f:
+                f.write("dependencies:\n  - name: good\n    version: 0.1.0\n    repository: file://../../outside\n")
+            res, report = self.run_json("--root", root, "--dependency-build")
+            self.assertEqual(res.returncode, 1)
+            notes = report["charts"][0]["notes"]
+            self.assertTrue(any(n.startswith("UNREVIEWED: file:// dependencies outside --root") for n in notes), notes)
+
+    def test_flow_style_dependencies_noted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = Path(tmp) / "app"
+            shutil.copytree(FIXTURES / "good", chart)
+            with open(chart / "Chart.yaml", "a", encoding="utf-8") as f:
+                f.write('dependencies: [{name: redis, version: "1.0.0", repository: "oci://example.invalid/c"}]\n')
+            res, report = self.run_json("--root", tmp)
+            self.assertEqual(res.returncode, 1)  # helm itself reports redis missing
+            self.assertTrue(any(n.startswith("UNREVIEWED: dependency check") for n in report["charts"][0]["notes"]))
+
+    def test_out_files_distinct_for_colliding_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = Path(tmp) / "repo/app"
+            shutil.copytree(FIXTURES / "good", chart)
+            (chart / "values-prod.yaml").write_text("port: 1111\n", encoding="utf-8")
+            (chart / "values-prod.yml").write_text("port: 2222\n", encoding="utf-8")
+            dev, prod = Path(tmp) / "env/dev/values.yaml", Path(tmp) / "env/prod/values.yaml"
+            write(dev, "port: 3333\n")
+            write(prod, "port: 4444\n")
+            out = Path(tmp) / "out"
+            res, report = self.run_json("--root", chart.parent, "--out", out, "--values", dev, "--values", prod)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            outs = [p["out"] for p in report["charts"][0]["profiles"]]
+            self.assertEqual(len(outs), 6)
+            self.assertEqual(len(set(outs)), 6, outs)
+            by_id = {p["profile"]: p["out"] for p in report["charts"][0]["profiles"]}
+            extras = sorted(k for k in by_id if k.startswith("extra/values.yaml~"))
+            self.assertEqual(len(extras), 2, list(by_id))
+            expect = {"values-prod.yaml": 1111, "values-prod.yml": 2222}
+            expect.update({k: n for k, n in zip(
+                sorted(extras, key=lambda k: [p["values"] for p in report["charts"][0]["profiles"]
+                                              if p["profile"] == k][0]), (3333, 4444))})
+            for pid, port in expect.items():
+                self.assertIn(f"port: {port}", Path(by_id[pid]).read_text(encoding="utf-8"), pid)
 
 
 class Validate(unittest.TestCase):
