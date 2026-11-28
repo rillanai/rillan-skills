@@ -10,8 +10,7 @@ CustomResourceDefinition, ValidatingAdmissionPolicy(Binding) and
 Validating/MutatingWebhookConfiguration manifests in the checkout. It does not
 judge anything; it gives the audit exact rows to start from.
 
-CSV files (written to --out DIR, or printed as fenced csv blocks after the
-summary when --out is omitted):
+CSV files (written to --out DIR; without --out only the summary is printed):
 
   inventory.csv        kind,path,name,roles,go_files,generated_files,test_files,objects
                        One row per Go package (kind=package; roles from
@@ -45,9 +44,16 @@ summary when --out is omitted):
 basis is "exact" unless stated otherwise. Paths are relative to --root with
 forward slashes; rows are sorted.
 
-The summary (stdout) gives totals and an UNREVIEWED/INACCESSIBLE list (files
-that did not parse, packages go list could not list, manifests in an
-unsupported YAML form such as Helm templates).
+The summary (stdout) gives totals, the skipped paths, and an
+UNREVIEWED/INACCESSIBLE list (files that did not parse, packages go list could
+not list, manifests in an unsupported YAML form such as Helm templates).
+
+Discovery skips hidden directories (names starting with "."; this covers .git
+and agent worktrees under .claude/), node_modules, vendor, target, dist, build
+and __pycache__, any path component starting with "-", and every path matching
+an --exclude glob (fnmatch syntax, matched against the path relative to --root
+with forward slashes; "*" also matches "/"). `go list ./...` additionally
+ignores testdata and "_" directories, as the go command always does.
 
 Exit codes: 0 success; 1 ran, but something is UNREVIEWED/INACCESSIBLE or go
 list failed; 2 usage error; 3 `go` is not on PATH (packages and Go syntax
@@ -56,6 +62,7 @@ cannot be read exactly without it).
 
 import argparse
 import csv
+import fnmatch
 import io
 import json
 import os
@@ -574,7 +581,7 @@ MANIFEST_KINDS = {
 MANIFEST_KIND_RE = re.compile(
     r"^kind:\s*[\"']?(" + "|".join(MANIFEST_KINDS) + r")[\"']?\s*$", re.M
 )
-SKIP_DIRS = {".git", "vendor", "node_modules", "testdata", "bin"}
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
 WEBHOOK_METHODS = ("Default", "ValidateCreate", "ValidateUpdate", "ValidateDelete")
 WATCH_CALLS = ("For", "Owns", "Watches", "WatchesRawSource", "WatchesMetadata")
 
@@ -907,18 +914,52 @@ def hostile(relpath):
     return any(part.startswith("-") for part in relpath.split("/"))
 
 
-def collect(root, go):
+class Skips:
+    """Decides which relative paths discovery skips, and remembers why."""
+
+    def __init__(self, excludes):
+        self.excludes = list(excludes)
+        self.skipped = {}
+
+    def why(self, relpath):
+        if relpath in ("", "."):
+            return None
+        parts = relpath.split("/")
+        for i, part in enumerate(parts):
+            prefix = "/".join(parts[: i + 1])
+            if part.startswith("."):
+                return prefix, "hidden"
+            if part in SKIP_DIRS:
+                return prefix, "default skip"
+            if part.startswith("-"):
+                return prefix, "name starts with '-'"
+            glob = next((g for g in self.excludes if fnmatch.fnmatchcase(prefix, g)), None)
+            if glob is not None:
+                return prefix, f"--exclude {glob}"
+        return None
+
+    def skip(self, relpath):
+        r = self.why(relpath)
+        if r:
+            self.skipped[r[0]] = r[1]
+        return r is not None
+
+
+def collect(root, go, skips):
     unreviewed = []
     pkgs = go_list(go, root)
     helper_pkgs, pkg_meta = [], {}
     for p in pkgs:
         d = rel(root, p.get("Dir", root))
-        if hostile(d):
+        if skips.skip(d):
             continue
         files = sorted(
-            (Path(d) / f).as_posix() if d != "." else f
-            for f in p.get("GoFiles", []) + p.get("CgoFiles", []) + p.get("IgnoredGoFiles", [])
-            if not f.startswith("-")
+            path
+            for path in (
+                (Path(d) / f).as_posix() if d != "." else f
+                for f in p.get("GoFiles", []) + p.get("CgoFiles", []) + p.get("IgnoredGoFiles", [])
+            )
+            if not skips.skip(path)
         )
         tests = len(p.get("TestGoFiles", [])) + len(p.get("XTestGoFiles", []))
         pkg_meta[d] = {"import_path": p.get("ImportPath", ""), "name": p.get("Name", ""), "files": files, "tests": tests}
@@ -934,12 +975,14 @@ def collect(root, go):
     return pkg_meta, facts, unreviewed
 
 
-def scan_manifests(root, unreviewed):
+def scan_manifests(root, unreviewed, skips):
     docs = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith((".", "_", "-")))
+        base = rel(root, dirpath)
+        join = (lambda n: n) if base == "." else (lambda n: f"{base}/{n}")
+        dirnames[:] = sorted(d for d in dirnames if not skips.skip(join(d)))
         for fn in sorted(filenames):
-            if not fn.endswith((".yaml", ".yml")) or fn.startswith("-"):
+            if not fn.endswith((".yaml", ".yml")) or skips.skip(join(fn)):
                 continue
             path = Path(dirpath, fn)
             try:
@@ -960,9 +1003,9 @@ def scan_manifests(root, unreviewed):
     return docs
 
 
-def build(root, go):
-    pkg_meta, facts, unreviewed = collect(root, go)
-    manifests = scan_manifests(root, unreviewed)
+def build(root, go, skips):
+    pkg_meta, facts, unreviewed = collect(root, go, skips)
+    manifests = scan_manifests(root, unreviewed, skips)
 
     # Package markers: group/version per API package dir.
     pkg_markers = {}
@@ -1167,7 +1210,7 @@ def render(name, rows):
     return buf.getvalue()
 
 
-def summary(root, tables, unreviewed):
+def summary(root, tables, unreviewed, skipped):
     def count(table, col, val):
         return sum(1 for r in tables[table] if r[col] == val)
 
@@ -1200,8 +1243,10 @@ def summary(root, tables, unreviewed):
         f"finalizers: {len({r[0] for r in fin if r[5] == 'exact'})} distinct resolved values, "
         f"{sum(1 for r in fin if r[5] != 'INFERENCE')} call sites ({sum(1 for r in fin if r[5] == 'unresolved')} unresolved), "
         f"{sum(1 for r in fin if r[5] == 'INFERENCE')} finalizer-named constants (INFERENCE)",
-        f"UNREVIEWED/INACCESSIBLE: {len(unreviewed)}",
+        f"skipped: {len(skipped)}",
     ]
+    lines += [f"- {p} ({why})" for p, why in sorted(skipped.items())]
+    lines += [f"UNREVIEWED/INACCESSIBLE: {len(unreviewed)}"]
     lines += [f"- {p}: {why}" for p, why in unreviewed]
     return "\n".join(lines) + "\n"
 
@@ -1213,8 +1258,10 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--root", default=".", help="operator checkout to inventory: a Go module root (default: .)")
-    ap.add_argument("--out", metavar="DIR", help="write the CSV files to DIR (created if missing); "
-                    "without it they are printed after the summary as fenced csv blocks")
+    ap.add_argument("--out", metavar="DIR", help="write the CSV files to DIR (created if missing; an existing "
+                    "DIR is reused and only these five files are replaced); without it only the summary is printed")
+    ap.add_argument("--exclude", metavar="GLOB", action="append", default=[],
+                    help="skip paths matching GLOB, relative to --root (repeatable), e.g. 'hack/*' or 'charts'")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -1225,21 +1272,19 @@ def main(argv=None):
         print("ERROR: `go` is not on PATH; install Go or inventory by hand (see audit.md PHASE 1).", file=sys.stderr)
         return 3
     try:
-        tables, unreviewed = build(root, go)
+        skips = Skips(args.exclude)
+        tables, unreviewed = build(root, go, skips)
     except Failure as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    sys.stdout.write(summary(root, tables, unreviewed))
+    sys.stdout.write(summary(root, tables, unreviewed, skips.skipped))
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         for name, rows in tables.items():
             (out / name).write_text(render(name, rows), encoding="utf-8", newline="")
         sys.stdout.write("wrote: " + ", ".join((out / n).as_posix() for n in tables) + "\n")
-    else:
-        for name, rows in tables.items():
-            sys.stdout.write(f"\n## {name}\n\n```csv\n{render(name, rows)}```\n")
     return 1 if unreviewed else 0
 
 

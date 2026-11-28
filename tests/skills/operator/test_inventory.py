@@ -43,14 +43,34 @@ class InventoryTest(unittest.TestCase):
         self.assertIn("controllers: reconcilers 1, registrations 1, watches 3 (For 1, Owns 2)", res.stdout)
         self.assertIn("UNREVIEWED/INACCESSIBLE: 0", res.stdout)
 
-    def test_stdout_mode_is_deterministic_and_fenced(self):
+    def test_stdout_mode_is_summary_only_and_deterministic(self):
         require_working_tool("go", "version")
         a = run_script("operator", "inventory.py", "--root", FIXTURE)
         b = run_script("operator", "inventory.py", "--root", FIXTURE)
         self.assertEqual(a.returncode, 0, a.stderr)
         self.assertEqual(a.stdout, b.stdout)
+        self.assertIn("rbac markers: 3", a.stdout)
+        self.assertNotIn("```", a.stdout)
+        self.assertNotIn("row_type", a.stdout)
+
+    def test_skips_hidden_build_and_excluded_paths(self):
+        require_working_tool("go", "version")
+        root = self.dir / "op"
+        shutil.copytree(FIXTURE, root)
+        # An agent worktree holding a whole copy of the repo must not double counts.
+        shutil.copytree(FIXTURE, root / ".claude" / "worktrees" / "agent-x", ignore=shutil.ignore_patterns("go.mod"))
+        (root / "build" / "gen").mkdir(parents=True)
+        (root / "build" / "gen" / "gen.go").write_text(
+            "package gen\n\ntype R struct{}\n\nfunc (R) Reconcile() {}\n", encoding="utf-8")
+        (root / "hack").mkdir()
+        shutil.copy(FIXTURE / "config" / "crd" / "bases" / "cache.example.com_memcacheds.yaml", root / "hack" / "crd.yaml")
+        out = self.dir / "out"
+        res = run_script("operator", "inventory.py", "--root", root, "--out", out, "--exclude", "hack")
+        self.assertEqual(res.returncode, 0, res.stderr)
         for name, want in EXPECTED.items():
-            self.assertIn(f"## {name}\n\n```csv\n{want}```\n", a.stdout)
+            with self.subTest(csv=name):
+                self.assertEqual((out / name).read_text(encoding="utf-8"), want)
+        self.assertIn("skipped: 3\n- .claude (hidden)\n- build (default skip)\n- hack (--exclude hack)\n", res.stdout)
 
     def test_unreviewed_exits_1(self):
         require_working_tool("go", "version")
