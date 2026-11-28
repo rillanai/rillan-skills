@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # Kubernetes Operator Audit Deep Dive
 
 ## Purpose
@@ -20,11 +20,11 @@ This skill overlays Go audit discipline with controller-specific concerns around
 - Execute only the requested phase and stop at the phase boundary.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every factual claim in an audit must come from a tool invocation, not inference. Read the reconciler, API type, watch, or generated artifact before writing the finding.
 - Prefer structural or type-aware tooling (LSP, `gopls`) for reconciler call graphs and owner-reference chains; fall back to text search only when it is not available.
-- Issue independent tool calls (API scans, controller inventories, CRD manifest reads, RBAC marker greps) in parallel.
+- Issue independent tool calls (API scans, controller inventories, CRD manifest reads, RBAC marker greps) in parallel when your host supports it; otherwise run them sequentially.
 - If evidence cannot be gathered (generated code hidden, envtest unavailable), record it under `UNREVIEWED/INACCESSIBLE` rather than guessing.
 
 ## When To Use
