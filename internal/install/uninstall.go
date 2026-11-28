@@ -167,8 +167,8 @@ func Uninstall(opts UninstallOptions) (int, error) {
 					opts.Logger("[=] %s/%s: %s is recorded for another tool — leaving it", t, pack, p)
 					continue
 				}
-				if _, ok := readVersion(l.router(pack)); !ok {
-					opts.Logger("[!] %s/%s: %s was not installed by rillan-skills (no manifest entry or version marker) — leaving it", t, pack, p)
+				if !l.managed(pack) {
+					opts.Logger("[!] %s/%s: %s was not installed by rillan-skills (no manifest entry, lock or version marker) — leaving it", t, pack, p)
 					continue
 				}
 				if removePath(p, opts) {

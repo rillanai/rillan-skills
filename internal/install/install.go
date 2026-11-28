@@ -153,6 +153,20 @@ func (l legacyLayout) router(pack string) string {
 	return filepath.Join(l.path(pack), routerFile)
 }
 
+// managed reports whether the pack installed in this layout was written by
+// rillan-skills: a pack directory with a valid skill.lock.yaml, or (installs
+// predating the lock, including the old single-file OpenCode agents) a router
+// carrying a version marker.
+func (l legacyLayout) managed(pack string) bool {
+	if !l.singleFile {
+		if lk, err := readLock(l.path(pack), pack); err == nil && lk != nil {
+			return true
+		}
+	}
+	_, ok := readVersion(l.router(pack))
+	return ok
+}
+
 // ManualHint returns guidance for tools the installer cannot target directly,
 // or "" when the tool is supported.
 func ManualHint(t Tool) string {
@@ -338,35 +352,49 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 		installed = "pack " + v // pre-lock install: its own pack version, not a release
 	}
 
-	if lock != nil && !moving {
-		edited := modifiedFiles(dest, lock)
-		same := sameDigests(lock.Spec.Digests, p.digests())
-		switch {
-		case len(edited) > 0 && !r.opts.Force:
+	// A valid lock at the destination protects it whether this tool is
+	// updating in place or moving an old install into a directory another
+	// tool already owns: local edits and a newer release both win unless
+	// --force.
+	if lock != nil && !r.opts.Force {
+		if edited := modifiedFiles(dest, lock); len(edited) > 0 {
 			log("[!] %s/%s: %d installed file(s) changed since install (%s) — skipping to keep your edits (use --force to overwrite)", t, p.Name, len(edited), strings.Join(edited, ", "))
 			return nil
-		case same && !r.opts.Force:
-			r.current[dest] = t
-			if lock.Spec.Version == version && prev != nil && prev.Version == version {
-				log("[=] %s/%s: up-to-date (%s)", t, p.Name, version)
-				return nil
-			}
-			// Content is unchanged; only the release that vouches for it
-			// moved. Refresh the lock and the manifest, leave the files.
-			log("[=] %s/%s: content unchanged — recorded as %s (was %s)", t, p.Name, version, lock.Spec.Version)
-			if r.opts.DryRun {
-				return nil
-			}
-			if err := r.writeLock(dest, p); err != nil {
-				return fmt.Errorf("install %s: %w", p.Name, err)
-			}
-			r.man.upsert(entry)
-			r.dirty = true
-			return nil
-		case !r.opts.Force && isRelease(lock.Spec.Version) && isRelease(version) && compareSemver(trimV(version), trimV(lock.Spec.Version)) < 0:
+		}
+		if isRelease(lock.Spec.Version) && isRelease(version) && compareSemver(trimV(version), trimV(lock.Spec.Version)) < 0 {
 			log("[!] %s/%s: installed by newer rillan-skills %s than this %s — skipping (use --force to downgrade)", t, p.Name, lock.Spec.Version, version)
 			return nil
 		}
+	}
+
+	// Unchanged content: leave the files, but bring the lock and this tool's
+	// manifest entry up to date (release, and the recorded file list, so a
+	// file a sharing tool already dropped is deleted rather than forgotten).
+	if lock != nil && !moving && !r.opts.Force && sameDigests(lock.Spec.Digests, p.digests()) {
+		r.current[dest] = t
+		if lock.Spec.Version == version && prev != nil && prev.Version == version && sameFileList(prev.Files, files) {
+			log("[=] %s/%s: up-to-date (%s)", t, p.Name, version)
+			return nil
+		}
+		if lock.Spec.Version != version {
+			log("[=] %s/%s: content unchanged — recorded as %s (was %s)", t, p.Name, version, lock.Spec.Version)
+		} else {
+			log("[=] %s/%s: content unchanged (%s) — refreshing the manifest record", t, p.Name, version)
+		}
+		if r.opts.DryRun {
+			return nil
+		}
+		if lock.Spec.Version != version {
+			if err := r.writeLock(dest, p); err != nil {
+				return fmt.Errorf("install %s: %w", p.Name, err)
+			}
+		}
+		if prev != nil {
+			r.removeStale(t, p.Name, prev.Files, files, relDest)
+		}
+		r.man.upsert(entry)
+		r.dirty = true
+		return nil
 	}
 
 	verb := fmt.Sprintf("installed %s", version)
@@ -548,6 +576,19 @@ func hasFileOutside(files []string, dir string) bool {
 		}
 	}
 	return false
+}
+
+// sameFileList reports whether two recorded file lists hold the same paths.
+func sameFileList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, f := range a {
+		if !contains(b, f) {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(list []string, s string) bool {
