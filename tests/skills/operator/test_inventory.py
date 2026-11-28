@@ -63,14 +63,56 @@ class InventoryTest(unittest.TestCase):
         (root / "build" / "gen" / "gen.go").write_text(
             "package gen\n\ntype R struct{}\n\nfunc (R) Reconcile() {}\n", encoding="utf-8")
         (root / "hack").mkdir()
-        shutil.copy(FIXTURE / "config" / "crd" / "bases" / "cache.example.com_memcacheds.yaml", root / "hack" / "crd.yaml")
+        crd = FIXTURE / "config" / "crd" / "bases" / "cache.example.com_memcacheds.yaml"
+        shutil.copy(crd, root / "hack" / "crd.yaml")
+        # Go-ignored trees hold fixtures, not the operator's manifests.
+        for d in ("config/testdata", "_tools"):
+            (root / d).mkdir(parents=True)
+            shutil.copy(crd, root / d / "crd.yaml")
         out = self.dir / "out"
         res = run_script("operator", "inventory.py", "--root", root, "--out", out, "--exclude", "hack")
         self.assertEqual(res.returncode, 0, res.stderr)
         for name, want in EXPECTED.items():
             with self.subTest(csv=name):
                 self.assertEqual((out / name).read_text(encoding="utf-8"), want)
-        self.assertIn("skipped: 3\n- .claude (hidden)\n- build (default skip)\n- hack (--exclude hack)\n", res.stdout)
+        self.assertIn(
+            "skipped: 5\n- .claude (hidden)\n- _tools (Go-ignored ('_' prefix))\n- build (default skip)\n"
+            "- config/testdata (default skip)\n- hack (--exclude hack)\n",
+            res.stdout,
+        )
+
+    def test_large_csvs_are_chunked_and_stale_parts_removed(self):
+        require_working_tool("go", "version")
+        out = self.dir / "out"
+        out.mkdir()
+        (out / "controller_index.csv").write_text("stale\n", encoding="utf-8")
+        (out / "controller_index.part09.csv").write_text("stale\n", encoding="utf-8")
+        (out / "controller_index.notes.csv").write_text("keep\n", encoding="utf-8")
+        res = run_script("operator", "inventory.py", "--root", FIXTURE, "--out", out, "--rows-per-part", "4")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        header, *rows = EXPECTED["controller_index.csv"].splitlines(keepends=True)
+        parts = sorted(p.name for p in out.glob("controller_index.part*.csv"))
+        self.assertEqual(parts, [f"controller_index.part0{n}.csv" for n in range(1, 5)])
+        got = []
+        for p in parts:
+            first, *chunk = (out / p).read_text(encoding="utf-8").splitlines(keepends=True)
+            self.assertEqual(first, header)
+            self.assertLessEqual(len(chunk), 4)
+            got += chunk
+        self.assertEqual(got, rows)
+        self.assertFalse((out / "controller_index.csv").exists())
+        self.assertEqual((out / "rbac.csv").read_text(encoding="utf-8"), EXPECTED["rbac.csv"])  # 3 rows: unsplit
+
+        # Back to the default limit: the parts go, the single file returns.
+        res = run_script("operator", "inventory.py", "--root", FIXTURE, "--out", out)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(list(out.glob("controller_index.part*.csv")), [])
+        self.assertEqual((out / "controller_index.csv").read_text(encoding="utf-8"), EXPECTED["controller_index.csv"])
+        self.assertEqual((out / "controller_index.notes.csv").read_text(encoding="utf-8"), "keep\n")
+
+    def test_rows_per_part_must_be_positive(self):
+        res = run_script("operator", "inventory.py", "--root", FIXTURE, "--rows-per-part", "0")
+        self.assertEqual(res.returncode, 2)
 
     def test_unreviewed_exits_1(self):
         require_working_tool("go", "version")

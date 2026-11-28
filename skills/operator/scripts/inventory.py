@@ -50,10 +50,15 @@ not list, manifests in an unsupported YAML form such as Helm templates).
 
 Discovery skips hidden directories (names starting with "."; this covers .git
 and agent worktrees under .claude/), node_modules, vendor, target, dist, build
-and __pycache__, any path component starting with "-", and every path matching
-an --exclude glob (fnmatch syntax, matched against the path relative to --root
-with forward slashes; "*" also matches "/"). `go list ./...` additionally
-ignores testdata and "_" directories, as the go command always does.
+and __pycache__, Go-ignored trees (testdata, names starting with "_"), any path
+component starting with "-", and every path matching an --exclude glob (fnmatch
+syntax, matched against the path relative to --root with forward slashes; "*"
+also matches "/").
+
+A CSV with more than --rows-per-part data rows (default 500, the audit's
+artifact limit) is written as <name>.part01.csv, <name>.part02.csv, ... each
+with the header row. Reusing an existing --out removes stale parts (and the
+unsplit file) of these five outputs only; nothing else in DIR is touched.
 
 Exit codes: 0 success; 1 ran, but something is UNREVIEWED/INACCESSIBLE or go
 list failed; 2 usage error; 3 `go` is not on PATH (packages and Go syntax
@@ -581,7 +586,8 @@ MANIFEST_KINDS = {
 MANIFEST_KIND_RE = re.compile(
     r"^kind:\s*[\"']?(" + "|".join(MANIFEST_KINDS) + r")[\"']?\s*$", re.M
 )
-SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
+ROWS_PER_PART = 500  # audit.md: chunk artifacts to 500 rows per file part
 WEBHOOK_METHODS = ("Default", "ValidateCreate", "ValidateUpdate", "ValidateDelete")
 WATCH_CALLS = ("For", "Owns", "Watches", "WatchesRawSource", "WatchesMetadata")
 
@@ -931,6 +937,8 @@ class Skips:
                 return prefix, "hidden"
             if part in SKIP_DIRS:
                 return prefix, "default skip"
+            if part.startswith("_"):
+                return prefix, "Go-ignored ('_' prefix)"
             if part.startswith("-"):
                 return prefix, "name starts with '-'"
             glob = next((g for g in self.excludes if fnmatch.fnmatchcase(prefix, g)), None)
@@ -1210,6 +1218,28 @@ def render(name, rows):
     return buf.getvalue()
 
 
+def write_tables(out, tables, per_part):
+    """Write each table as <name>.csv, or as <name>.partNN.csv chunks when it
+    has more than per_part rows, and drop this script's own stale outputs."""
+    written = []
+    for name, rows in tables.items():
+        stem = name[: -len(".csv")]
+        part_re = re.compile(re.escape(stem) + r"\.part\d+\.csv")
+        stale = {p.name for p in out.iterdir() if p.is_file() and (p.name == name or part_re.fullmatch(p.name))}
+        if len(rows) <= per_part:
+            files = {name: rows}
+        else:
+            chunks = [rows[i:i + per_part] for i in range(0, len(rows), per_part)]
+            width = max(2, len(str(len(chunks))))
+            files = {f"{stem}.part{n:0{width}d}.csv": c for n, c in enumerate(chunks, 1)}
+        for fn, chunk in files.items():
+            (out / fn).write_text(render(name, chunk), encoding="utf-8", newline="")
+            written.append(fn)
+        for fn in sorted(stale - set(files)):
+            (out / fn).unlink()
+    return written
+
+
 def summary(root, tables, unreviewed, skipped):
     def count(table, col, val):
         return sum(1 for r in tables[table] if r[col] == val)
@@ -1259,10 +1289,14 @@ def main(argv=None):
     )
     ap.add_argument("--root", default=".", help="operator checkout to inventory: a Go module root (default: .)")
     ap.add_argument("--out", metavar="DIR", help="write the CSV files to DIR (created if missing; an existing "
-                    "DIR is reused and only these five files are replaced); without it only the summary is printed")
+                    "DIR is reused and only these five outputs and their .partNN chunks are replaced); without it only the summary is printed")
     ap.add_argument("--exclude", metavar="GLOB", action="append", default=[],
                     help="skip paths matching GLOB, relative to --root (repeatable), e.g. 'hack/*' or 'charts'")
+    ap.add_argument("--rows-per-part", type=int, default=ROWS_PER_PART, metavar="N",
+                    help=f"split a CSV with more than N rows into .partNN.csv files (default {ROWS_PER_PART})")
     args = ap.parse_args(argv)
+    if args.rows_per_part < 1:
+        ap.error("--rows-per-part must be at least 1")
 
     root = Path(args.root).resolve()
     if not root.is_dir():
@@ -1282,9 +1316,8 @@ def main(argv=None):
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        for name, rows in tables.items():
-            (out / name).write_text(render(name, rows), encoding="utf-8", newline="")
-        sys.stdout.write("wrote: " + ", ".join((out / n).as_posix() for n in tables) + "\n")
+        written = write_tables(out, tables, args.rows_per_part)
+        sys.stdout.write("wrote: " + ", ".join((out / n).as_posix() for n in written) + "\n")
     return 1 if unreviewed else 0
 
 
