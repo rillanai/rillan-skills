@@ -43,7 +43,8 @@ type UninstallOptions struct {
 // Uninstall removes the packs this installer recorded, per tool. It uses the
 // manifest as the source of truth for which files to delete so it never
 // removes unrelated files sharing a skills directory; for tools with no
-// manifest entry it falls back to removing known pack paths that exist on disk.
+// manifest entry it falls back to removing known pack paths whose router
+// carries a version marker.
 func Uninstall(opts UninstallOptions) (int, error) {
 	if opts.Logger == nil {
 		opts.Logger = func(string, ...any) {}
@@ -132,10 +133,16 @@ func Uninstall(opts UninstallOptions) (int, error) {
 		}
 
 		// Fallback: no manifest record for this tool — remove known pack paths
-		// that are present on disk.
+		// that are present on disk, but only when their router carries this
+		// installer's version marker. A same-named path without one belongs to
+		// the user and is left alone.
 		for _, pack := range opts.KnownPacks {
 			p := InstalledPath(t, base, pack)
 			if _, err := os.Stat(p); err != nil {
+				continue
+			}
+			if !managedOnDisk(t, base, pack) {
+				opts.Logger("[!] %s/%s: %s was not installed by rillan-skills (no manifest entry or version marker) — leaving it", t, pack, p)
 				continue
 			}
 			if removePath(p, opts) {
