@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Rillan AI LLC
+# SPDX-License-Identifier: Apache-2.0
+"""Mechanical inventory of a Terraform/OpenTofu checkout for terraform/audit.md.
+
+Walks --root (skipping .git/ and .terraform/ directories), lexes every `.tf`
+file with a block-level HCL lexer (comments, quoted strings with escapes and
+${...}/%{...} templates, heredocs, nested braces), and extracts top-level block
+headers plus the specific attributes an audit inventory needs. It does not
+evaluate expressions: values are reported as their literal source text.
+
+Directories that contain `.tf` files are modules. A module is a root when it
+declares a backend or `cloud` block (EVIDENCE), a child when a local `module`
+source in the checkout resolves to it (EVIDENCE), and otherwise a root by
+INFERENCE (nothing in the checkout calls it). Remote module sources are never
+fetched; their internals are not counted.
+
+Writes a summary to stdout. With --out DIR it also writes these CSVs:
+
+  files.csv         path,kind  (every file; kind tf, tf_json, tfvars,
+                    tfvars_json, tftest, tfbackend, lock, tfstate, hcl, other)
+  modules.csv       one row per module directory: role, role_basis,
+                    role_confidence, module addresses, callers, backend,
+                    required_version, lock file, block counts
+  backends.csv      dir,type,file,line,settings  (one row per backend/cloud
+                    block, plus `none_declared` for roots without one;
+                    secret-looking settings are redacted)
+  providers.csv     dir,kind,name,source,constraint,alias,locked_version,file,line
+                    kind: required (required_providers), config (provider
+                    block), lock (.terraform.lock.hcl entry)
+  blocks.csv        dir,file,line,block,type,name,details  (every top-level
+                    block; details are sorted key=value pairs)
+  module_calls.csv  caller_dir,name,source,source_type,version,pin,
+                    resolved_dir,count_or_for_each,file,line  (call graph)
+  resource_index.csv  the Phase 2 artifact, header exactly as audit.md
+  module_index.csv    the Phase 2 artifact, header exactly as audit.md
+                      (`purpose` is left blank for the auditor)
+  errors.csv        file,line,message  (files that could not be parsed)
+  fmt_check.csv     path  (only with --validate: files `fmt -check` flags)
+
+resource_index.csv has one row per block per module address it is reachable
+at (a child module called twice yields two rows); module_path is `root` for
+blocks in a root module and blank when no root reaches the module.
+dependencies_top lists only references that resolve to a resource or data
+block declared in the same module directory.
+
+Files and directories whose name starts with `-` are not read (a name like
+that could be taken for a tool flag); they are listed in files.csv with kind
+`skipped` and in the summary.
+
+--validate runs `terraform fmt -check -recursive <absolute --root>` (or `tofu`
+when terraform is absent). It is read-only; init, plan and apply are never run.
+
+Exit codes: 0 success; 1 inventory written but some files could not be parsed
+or `fmt -check` flagged files; 2 usage error; 3 --validate given and neither
+terraform nor tofu is on PATH.
+"""
+
+import argparse
+import csv
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+SKIP_DIRS = {".git", ".terraform"}
+IDENT_START = re.compile(r"[A-Za-z_]")
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+HEREDOC = re.compile(r"<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n")
+OPERATORS = ("...", "==", "!=", "<=", ">=", "=>", "&&", "||", "::")
+SECRET_KEY = re.compile(r"(secret|password|token|access_key|sas|client_certificate|private_key|credentials)", re.I)
+EXACT_VERSION = re.compile(r"^\s*=?\s*v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\s*$")
+GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+REGISTRY_PART = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
+PUBLIC_REGISTRIES = {"registry.terraform.io", "registry.opentofu.org"}
+MODULE_META = {"source", "version", "count", "for_each", "providers", "depends_on"}
+LIFECYCLE_RULES = ("create_before_destroy", "prevent_destroy", "ignore_changes", "replace_triggered_by")
+
+OPENERS = {"(": ")", "[": "]", "{": "}", "TPL_OPEN": "TPL_CLOSE", "STR_START": "STR_END"}
+CLOSERS = {")", "]", "}", "TPL_CLOSE", "STR_END"}
+
+
+class ParseError(Exception):
+    def __init__(self, line, message):
+        super().__init__(message)
+        self.line = line
+        self.message = message
+
+
+class Tok:
+    __slots__ = ("kind", "value", "line", "start", "end")
+
+    def __init__(self, kind, value, line, start, end):
+        self.kind = kind
+        self.value = value
+        self.line = line
+        self.start = start
+        self.end = end
+
+    def __repr__(self):  # pragma: no cover - debugging aid
+        return f"Tok({self.kind!r}, {self.value!r}, {self.line})"
+
+
+# ---------------------------------------------------------------------------
+# Lexer
+
+
+def lex(text):
+    """Tokenize HCL native syntax.
+
+    Kinds: NL, IDENT, NUMBER, OP (punctuation/operators; value is the text),
+    STR_START (`"` or heredoc opener), STR_LIT (literal template text),
+    STR_END, TPL_OPEN (`${` or `%{`), TPL_CLOSE. Braces inside a template
+    interpolation are ordinary OP tokens, so nesting stays balanced.
+    """
+    toks = []
+    n = len(text)
+    i = 0
+    line = 1
+    # Mode stack entries: ("expr",) | ("interp", depth) | ("quoted", start_line)
+    # | ("heredoc", marker, start_line).
+    stack = [("expr",)]
+    lit = []
+    lit_start = 0
+    at_line_start = False
+
+    def flush_lit(pos):
+        nonlocal lit
+        if lit:
+            toks.append(Tok("STR_LIT", "".join(lit), line, lit_start, pos))
+            lit = []
+
+    while i < n:
+        mode = stack[-1]
+        kind = mode[0]
+        c = text[i]
+        if kind in ("expr", "interp"):
+            if c == "\n":
+                toks.append(Tok("NL", "\n", line, i, i + 1))
+                line += 1
+                i += 1
+            elif c in " \t\r\f﻿":
+                i += 1
+            elif c == "#" or text.startswith("//", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j
+            elif text.startswith("/*", i):
+                j = text.find("*/", i + 2)
+                if j < 0:
+                    raise ParseError(line, "unterminated /* comment")
+                line += text.count("\n", i, j)
+                i = j + 2
+            elif c == '"':
+                toks.append(Tok("STR_START", '"', line, i, i + 1))
+                stack.append(("quoted", line))
+                i += 1
+                lit_start = i
+            elif text.startswith("<<", i):
+                m = HEREDOC.match(text, i)
+                if not m:
+                    raise ParseError(line, "malformed heredoc opener")
+                toks.append(Tok("STR_START", m.group(0).strip(), line, i, m.end()))
+                stack.append(("heredoc", m.group(2), line))
+                line += 1
+                i = m.end()
+                lit_start = i
+                at_line_start = True
+            elif c == "{":
+                toks.append(Tok("OP", "{", line, i, i + 1))
+                if kind == "interp":
+                    stack[-1] = ("interp", mode[1] + 1)
+                i += 1
+            elif c == "}":
+                if kind == "interp" and mode[1] == 0:
+                    toks.append(Tok("TPL_CLOSE", "}", line, i, i + 1))
+                    stack.pop()
+                    i += 1
+                    lit_start = i
+                    at_line_start = False
+                else:
+                    toks.append(Tok("OP", "}", line, i, i + 1))
+                    if kind == "interp":
+                        stack[-1] = ("interp", mode[1] - 1)
+                    i += 1
+            elif IDENT_START.match(c):
+                m = IDENT.match(text, i)
+                toks.append(Tok("IDENT", m.group(0), line, i, m.end()))
+                i = m.end()
+            elif c.isdigit():
+                m = NUMBER.match(text, i)
+                toks.append(Tok("NUMBER", m.group(0), line, i, m.end()))
+                i = m.end()
+            else:
+                for op in OPERATORS:
+                    if text.startswith(op, i):
+                        break
+                else:
+                    op = c
+                toks.append(Tok("OP", op, line, i, i + len(op)))
+                i += len(op)
+            continue
+
+        # Template text: quoted string or heredoc body.
+        if kind == "heredoc" and at_line_start:
+            j = text.find("\n", i)
+            row = text[i:] if j < 0 else text[i:j]
+            if row.strip() == mode[1]:
+                flush_lit(i)
+                end = n if j < 0 else j
+                toks.append(Tok("STR_END", mode[1], line, i, end))
+                stack.pop()
+                i = end
+                continue
+            at_line_start = False
+        if text.startswith("$${", i) or text.startswith("%%{", i):
+            lit.append(text[i + 1 : i + 3])
+            i += 3
+        elif text.startswith("${", i) or text.startswith("%{", i):
+            flush_lit(i)
+            toks.append(Tok("TPL_OPEN", text[i : i + 2], line, i, i + 2))
+            stack.append(("interp", 0))
+            i += 2
+        elif kind == "quoted" and c == "\\":
+            esc = text[i + 1 : i + 2]
+            lit.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(esc, "\\" + esc))
+            i += 2
+        elif kind == "quoted" and c == '"':
+            flush_lit(i)
+            toks.append(Tok("STR_END", '"', line, i, i + 1))
+            stack.pop()
+            i += 1
+        elif kind == "quoted" and c == "\n":
+            raise ParseError(mode[1], "unterminated quoted string")
+        else:
+            if not lit:
+                lit_start = i
+            lit.append(c)
+            if c == "\n":
+                line += 1
+                at_line_start = True
+            i += 1
+
+    mode = stack[-1]
+    if mode[0] == "quoted":
+        raise ParseError(mode[1], "unterminated quoted string")
+    if mode[0] == "heredoc":
+        raise ParseError(mode[2], f"unterminated heredoc <<{mode[1]}")
+    if mode[0] == "interp":
+        raise ParseError(line, "unterminated template interpolation")
+    return toks
+
+
+# ---------------------------------------------------------------------------
+# Parser (structure only; expressions stay as token spans)
+
+
+class Attr:
+    __slots__ = ("name", "toks", "line")
+
+    def __init__(self, name, toks, line):
+        self.name = name
+        self.toks = toks
+        self.line = line
+
+
+class Block:
+    __slots__ = ("type", "labels", "attrs", "blocks", "line", "toks")
+
+    def __init__(self, type_, labels, line):
+        self.type = type_
+        self.labels = labels
+        self.attrs = {}
+        self.blocks = []
+        self.line = line
+        self.toks = []
+
+    def sub(self, type_):
+        return [b for b in self.blocks if b.type == type_]
+
+
+def parse_body(toks, i, closing):
+    """Parse body items from toks[i]; stop at a `}` when closing is true.
+    Returns (attrs, blocks, index-after)."""
+    attrs = {}
+    blocks = []
+    n = len(toks)
+    while True:
+        while i < n and toks[i].kind == "NL":
+            i += 1
+        if i >= n:
+            if closing:
+                raise ParseError(toks[-1].line if toks else 1, "unexpected end of file: missing }")
+            return attrs, blocks, i
+        t = toks[i]
+        if t.kind == "OP" and t.value == "}":
+            if closing:
+                return attrs, blocks, i + 1
+            raise ParseError(t.line, "unexpected }")
+        if t.kind != "IDENT":
+            raise ParseError(t.line, f"expected attribute or block name, found {t.value!r}")
+        name = t.value
+        i += 1
+        if i < n and toks[i].kind == "OP" and toks[i].value == "=":
+            i += 1
+            start = i
+            depth = []
+            while i < n:
+                k = toks[i]
+                key = k.kind if k.kind != "OP" else k.value
+                if not depth and (k.kind == "NL" or key == "}"):
+                    break
+                if key in OPENERS:
+                    depth.append(OPENERS[key])
+                elif key in CLOSERS:
+                    if not depth or depth[-1] != key:
+                        raise ParseError(k.line, f"unbalanced {k.value!r}")
+                    depth.pop()
+                i += 1
+            if depth:
+                raise ParseError(t.line, f"unterminated expression for {name}")
+            if start == i:
+                raise ParseError(t.line, f"missing value for {name}")
+            attrs[name] = Attr(name, toks[start:i], t.line)
+            continue
+        labels = []
+        while i < n:
+            k = toks[i]
+            if k.kind == "IDENT":
+                labels.append(k.value)
+                i += 1
+            elif k.kind == "STR_START" and k.value == '"':
+                j = i + 1
+                parts = []
+                while j < n and toks[j].kind == "STR_LIT":
+                    parts.append(toks[j].value)
+                    j += 1
+                if j >= n or toks[j].kind != "STR_END":
+                    raise ParseError(k.line, "block label must be a literal string")
+                labels.append("".join(parts))
+                i = j + 1
+            else:
+                break
+        if i >= n or not (toks[i].kind == "OP" and toks[i].value == "{"):
+            raise ParseError(t.line, f"expected {{ after block {name}")
+        blk = Block(name, labels, t.line)
+        body_start = i + 1
+        blk.attrs, blk.blocks, i = parse_body(toks, i + 1, True)
+        blk.toks = toks[body_start : i - 1]
+        blocks.append(blk)
+
+
+def parse_file(text):
+    toks = lex(text)
+    _, blocks, _ = parse_body(toks, 0, False)
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# Expression helpers
+
+
+def raw(attr, text):
+    """Literal source text of an attribute value, line breaks collapsed."""
+    if attr is None or not attr.toks:
+        return ""
+    s = text[attr.toks[0].start : attr.toks[-1].end]
+    return re.sub(r"\s*\n\s*", " ", s).strip()
+
+
+def literal(attr):
+    """The value of a plain string or bare-word expression, else None."""
+    if attr is None:
+        return None
+    ts = attr.toks
+    if len(ts) >= 2 and ts[0].kind == "STR_START" and ts[0].value == '"' and ts[-1].kind == "STR_END":
+        mid = ts[1:-1]
+        if all(t.kind == "STR_LIT" for t in mid):
+            return "".join(t.value for t in mid)
+        return None
+    if len(ts) == 1 and ts[0].kind in ("IDENT", "NUMBER"):
+        return ts[0].value
+    return None
+
+
+def value(attr, text):
+    lit = literal(attr)
+    return lit if lit is not None else raw(attr, text)
+
+
+def object_items(attr):
+    """Shallow `{ key = value, ... }` parse; returns {key: token list} or None."""
+    if attr is None:
+        return None
+    ts = attr.toks
+    if not ts or ts[0].kind != "OP" or ts[0].value != "{":
+        return None
+    # Commas separate items like newlines do; inside nested values they are
+    # ignored either way because the value scanner only stops at depth 0.
+    body = [Tok("NL", ",", t.line, t.start, t.end) if t.kind == "OP" and t.value == "," else t for t in ts[1:]]
+    try:
+        items, _, _ = parse_body(body, 0, True)
+    except ParseError:
+        return None
+    return items
+
+
+def traversals(toks):
+    """Yield root traversals as tuples of names, e.g. ('data','aws_ami','x')."""
+    n = len(toks)
+    for i, t in enumerate(toks):
+        if t.kind != "IDENT":
+            continue
+        if i > 0 and toks[i - 1].kind == "OP" and toks[i - 1].value in (".", "::"):
+            continue
+        parts = [t.value]
+        j = i + 1
+        while j + 1 < n and toks[j].kind == "OP" and toks[j].value == "." and toks[j + 1].kind == "IDENT":
+            parts.append(toks[j + 1].value)
+            j += 2
+        if len(parts) > 1:
+            yield tuple(parts)
+
+
+def implied_provider(rtype):
+    return rtype.split("_", 1)[0]
+
+
+def classify_source(src):
+    """Return (source_type, registry_host) for a module source string."""
+    s = src.strip()
+    if s in (".", "..") or s.startswith(("./", "../", ".\\", "..\\")):
+        return "local"
+    if s.startswith(("git::", "git@")) or re.match(r"^(github\.com|bitbucket\.org)/", s):
+        return "git"
+    if re.match(r"^[a-z0-9]+::", s) or s.startswith(("http://", "https://", "/")):
+        if re.match(r"^https?://", s) and re.search(r"\.git($|[/?])", s):
+            return "git"
+        return "other"
+    base = s.split("//", 1)[0].split("?", 1)[0]
+    parts = base.split("/")
+    if len(parts) == 3 and all(REGISTRY_PART.match(p) for p in parts):
+        return "public_registry"
+    if len(parts) == 4 and all(REGISTRY_PART.match(p) for p in parts[1:]) and re.match(r"^[A-Za-z0-9.-]+(:\d+)?$", parts[0]):
+        return "public_registry" if parts[0].lower() in PUBLIC_REGISTRIES else "private_registry"
+    return "other"
+
+
+def pin_of(source_type, src, version):
+    if source_type == "local":
+        return ""
+    if source_type in ("public_registry", "private_registry"):
+        if not version:
+            return "none"
+        return "exact" if EXACT_VERSION.match(version) else "constraint"
+    m = re.search(r"[?&]ref=([^&]+)", src)
+    if m:
+        return "exact" if GIT_SHA.match(m.group(1)) else "ref"
+    return "none"
+
+
+# ---------------------------------------------------------------------------
+# Inventory
+
+
+def file_kind(name):
+    low = name.lower()
+    if low == ".terraform.lock.hcl":
+        return "lock"
+    for suffix, kind in (
+        (".tf.json", "tf_json"),
+        (".tfvars.json", "tfvars_json"),
+        (".tftest.hcl", "tftest"),
+        (".tftest.json", "tftest"),
+        (".tfstate.backup", "tfstate"),
+        (".tfstate", "tfstate"),
+        (".tfbackend", "tfbackend"),
+        (".tfvars", "tfvars"),
+        (".tf", "tf"),
+        (".hcl", "hcl"),
+    ):
+        if low.endswith(suffix):
+            return kind
+    return "other"
+
+
+def rel(path, root):
+    r = path.relative_to(root).as_posix()
+    return r or "."
+
+
+def walk(root, skip):
+    """Every file under root, sorted, minus SKIP_DIRS and the skip paths.
+    Also returns the paths skipped because a component starts with `-` (such
+    a name could be read as a flag by a tool)."""
+    out, dashed = [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        keep = []
+        for x in sorted(dirnames):
+            if x in SKIP_DIRS or (d / x).resolve() in skip:
+                continue
+            if x.startswith("-"):
+                dashed.append(rel(d / x, root) + "/")
+                continue
+            keep.append(x)
+        dirnames[:] = keep
+        for f in filenames:
+            if f.startswith("-"):
+                dashed.append(rel(d / f, root))
+            else:
+                out.append(d / f)
+    return sorted(out, key=lambda p: rel(p, root)), sorted(dashed)
+
+
+class Module:
+    def __init__(self, d):
+        self.dir = d
+        self.tf_files = 0
+        self.required_version = []
+        self.backends = []  # (type, file, line, settings)
+        self.required = []  # provider rows
+        self.configs = []
+        self.locks = []
+        self.blocks = []  # (file, line, block, type, name, details)
+        self.resources = []  # (kind, type, name, provider, count_or_for_each, lifecycle, refs, file, line)
+        self.calls = []  # dicts
+        self.counts = defaultdict(int)
+        self.lock_file = False
+        self.callers = set()
+        self.role = ""
+        self.basis = ""
+        self.confidence = ""
+        self.addresses = []
+
+
+def settings_of(block, text, prefix=""):
+    out = []
+    for k in sorted(block.attrs):
+        v = "<redacted>" if SECRET_KEY.search(k) else value(block.attrs[k], text)
+        out.append(f"{prefix}{k}={v}")
+    for sub in block.blocks:
+        out.extend(settings_of(sub, text, f"{prefix}{sub.type}."))
+    return out
+
+
+def details(pairs):
+    return "; ".join(f"{k}={v}" for k, v in pairs if v != "")
+
+
+def flag(b):
+    return "true" if b else "false"
+
+
+def inventory_file(mod, fpath, frel, text):
+    blocks = parse_file(text)
+    for b in blocks:
+        name0 = b.labels[0] if b.labels else ""
+        name1 = b.labels[1] if len(b.labels) > 1 else ""
+        typ, name, det = "", "", []
+        mod.counts[b.type] += 1
+        if b.type in ("resource", "data") or (b.type == "ephemeral"):
+            typ, name = name0, name1
+            cfe = ""
+            for meta in ("count", "for_each"):
+                if meta in b.attrs:
+                    cfe = f"{meta} = {raw(b.attrs[meta], text)}"
+            lc = b.sub("lifecycle")
+            rules = []
+            for l in lc:
+                for r in LIFECYCLE_RULES:
+                    if r in l.attrs:
+                        v = raw(l.attrs[r], text)
+                        if v != "false":
+                            rules.append(f"{r}={v}")
+            prov = value(b.attrs.get("provider"), text) if "provider" in b.attrs else implied_provider(typ)
+            det = [
+                ("count_or_for_each", cfe),
+                ("lifecycle", flag(bool(lc))),
+                ("prevent_destroy", flag(any(r.startswith("prevent_destroy=") for r in rules))),
+                ("provider", prov),
+            ]
+            mod.resources.append((b.type, typ, name, prov, cfe, "; ".join(rules), b.toks, frel, b.line))
+        elif b.type == "module":
+            name = name0
+            src = value(b.attrs.get("source"), text)
+            ver = value(b.attrs.get("version"), text) if "version" in b.attrs else ""
+            st = classify_source(src) if src else "other"
+            cfe = ""
+            for meta in ("count", "for_each"):
+                if meta in b.attrs:
+                    cfe = f"{meta} = {raw(b.attrs[meta], text)}"
+            inputs = len([k for k in b.attrs if k not in MODULE_META])
+            pin = pin_of(st, src, ver)
+            mod.calls.append(dict(name=name, source=src, source_type=st, version=ver, pin=pin, cfe=cfe,
+                                  inputs=inputs, file=frel, line=b.line, resolved=""))
+            det = [("source", src), ("source_type", st), ("version", ver), ("pin", pin), ("count_or_for_each", cfe),
+                   ("providers", flag("providers" in b.attrs))]
+        elif b.type == "variable":
+            name = name0
+            det = [
+                ("type", raw(b.attrs.get("type"), text)),
+                ("default", flag("default" in b.attrs)),
+                ("sensitive", value(b.attrs.get("sensitive"), text) if "sensitive" in b.attrs else "false"),
+                ("validation", str(len(b.sub("validation")))),
+            ]
+            if "nullable" in b.attrs:
+                det.append(("nullable", value(b.attrs["nullable"], text)))
+            if "ephemeral" in b.attrs:
+                det.append(("ephemeral", value(b.attrs["ephemeral"], text)))
+        elif b.type == "output":
+            name = name0
+            det = [("sensitive", value(b.attrs.get("sensitive"), text) if "sensitive" in b.attrs else "false")]
+            if "ephemeral" in b.attrs:
+                det.append(("ephemeral", value(b.attrs["ephemeral"], text)))
+        elif b.type == "locals":
+            det = [("names", ";".join(sorted(b.attrs)))]
+            mod.counts["local_values"] += len(b.attrs)
+        elif b.type == "provider":
+            name = name0
+            alias = value(b.attrs.get("alias"), text) if "alias" in b.attrs else ""
+            det = [("alias", alias)]
+            mod.configs.append((name, alias, frel, b.line))
+        elif b.type == "moved":
+            det = [("from", raw(b.attrs.get("from"), text)), ("to", raw(b.attrs.get("to"), text))]
+        elif b.type == "import":
+            det = [("to", raw(b.attrs.get("to"), text)), ("id", raw(b.attrs.get("id"), text)),
+                   ("for_each", raw(b.attrs.get("for_each"), text))]
+        elif b.type == "removed":
+            lc = b.sub("lifecycle")
+            det = [("from", raw(b.attrs.get("from"), text)),
+                   ("destroy", raw(lc[0].attrs.get("destroy"), text) if lc else "")]
+        elif b.type == "terraform":
+            if "required_version" in b.attrs:
+                rv = value(b.attrs["required_version"], text)
+                mod.required_version.append(rv)
+                det.append(("required_version", rv))
+            for be in b.sub("backend"):
+                btype = be.labels[0] if be.labels else ""
+                mod.backends.append((btype, frel, be.line, "; ".join(settings_of(be, text))))
+                det.append(("backend", btype))
+            for cl in b.sub("cloud"):
+                mod.backends.append(("cloud", frel, cl.line, "; ".join(settings_of(cl, text))))
+                det.append(("backend", "cloud"))
+            names = []
+            for rp in b.sub("required_providers"):
+                for pname in sorted(rp.attrs):
+                    a = rp.attrs[pname]
+                    obj = object_items(a)
+                    if obj is not None:
+                        src = value(obj.get("source"), text) if "source" in obj else ""
+                        ver = value(obj.get("version"), text) if "version" in obj else ""
+                        aliases = raw(obj.get("configuration_aliases"), text) if "configuration_aliases" in obj else ""
+                    else:
+                        src, ver, aliases = "", value(a, text), ""
+                    mod.required.append((pname, src, ver, aliases, frel, a.line))
+                    names.append(pname)
+            if names:
+                det.append(("required_providers", ";".join(names)))
+        else:
+            name = name0
+            if len(b.labels) > 1:
+                typ, name = name0, name1
+        mod.blocks.append((frel, b.line, b.type, typ, name, details(det)))
+
+
+def inventory_lock(mod, frel, text):
+    for b in parse_file(text):
+        if b.type == "provider" and b.labels:
+            mod.locks.append((b.labels[0], value(b.attrs.get("constraints"), text) if "constraints" in b.attrs else "",
+                              value(b.attrs.get("version"), text) if "version" in b.attrs else "", frel, b.line))
+
+
+def build(root, skip):
+    files, dashed = walk(root, skip)
+    file_rows = [(p, "skipped") for p in dashed]
+    modules = {}
+    errors = []
+    locks = defaultdict(list)  # dir -> [(file, text)]; applied once modules are known
+    for p in files:
+        frel = rel(p, root)
+        kind = file_kind(p.name)
+        file_rows.append((frel, kind))
+        if kind not in ("tf", "lock", "tf_json"):
+            continue
+        d = rel(p.parent, root)
+        if kind == "tf_json":
+            errors.append((frel, "", "JSON configuration syntax is not inventoried; review by hand"))
+            continue
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as e:
+            errors.append((frel, "", f"unreadable: {e}"))
+            if kind == "tf":
+                modules.setdefault(d, Module(d)).tf_files += 1
+            continue
+        if kind == "lock":
+            locks[d].append((frel, text))
+            continue
+        mod = modules.setdefault(d, Module(d))
+        mod.tf_files += 1
+        try:
+            inventory_file(mod, p, frel, text)
+        except ParseError as e:
+            errors.append((frel, str(e.line), e.message))
+    for d, items in sorted(locks.items()):
+        if d not in modules:
+            continue
+        mod = modules[d]
+        mod.lock_file = True
+        for frel, text in items:
+            try:
+                inventory_lock(mod, frel, text)
+            except ParseError as e:
+                errors.append((frel, str(e.line), e.message))
+    return file_rows, modules, errors
+
+
+def resolve_calls(modules, root):
+    edges = defaultdict(list)  # caller dir -> [(name, callee dir)]
+    for d in sorted(modules):
+        mod = modules[d]
+        for c in mod.calls:
+            if c["source_type"] != "local":
+                continue
+            base = Path(root) / (d if d != "." else "") / c["source"].replace("\\", "/")
+            target = os.path.normpath(str(base))
+            try:
+                tr = Path(target).relative_to(Path(root)).as_posix() or "."
+            except ValueError:
+                continue
+            if tr == "..":
+                continue
+            if tr in modules:
+                c["resolved"] = tr
+                modules[tr].callers.add(d)
+                edges[d].append((c["name"], tr))
+    return edges
+
+
+def find_cycles(modules, edges):
+    cycles = set()
+    color = {}
+
+    def dfs(node, stack):
+        color[node] = 1
+        stack.append(node)
+        for _, nxt in edges.get(node, []):
+            if color.get(nxt) == 1:
+                cyc = stack[stack.index(nxt):]
+                k = cyc.index(min(cyc))
+                cycles.add(tuple(cyc[k:] + cyc[:k]))
+            elif nxt not in color:
+                dfs(nxt, stack)
+        stack.pop()
+        color[node] = 2
+
+    for d in sorted(modules):
+        if d not in color:
+            dfs(d, [])
+    return sorted(cycles)
+
+
+def classify(modules, edges):
+    for d, mod in modules.items():
+        if mod.backends:
+            mod.role, mod.confidence = "root", "EVIDENCE"
+            mod.basis = "declares " + ", ".join(sorted({b[0] if b[0] == "cloud" else f"backend {b[0]}" for b in mod.backends}))
+            if mod.callers:
+                mod.basis += "; also called as a module by " + ", ".join(sorted(mod.callers))
+        elif mod.callers:
+            mod.role, mod.confidence = "child", "EVIDENCE"
+            mod.basis = "local module source from " + ", ".join(sorted(mod.callers))
+        else:
+            mod.role, mod.confidence = "root", "INFERENCE"
+            mod.basis = "no backend/cloud block and no local module call in the checkout"
+
+    def visit(d, addr, path):
+        for name, callee in sorted(edges.get(d, [])):
+            if callee in path:
+                continue
+            a = f"{addr}.module.{name}" if addr else f"module.{name}"
+            modules[callee].addresses.append(a)
+            visit(callee, a, path | {callee})
+
+    for d in sorted(modules):
+        if modules[d].role == "root":
+            visit(d, "", {d})
+    for mod in modules.values():
+        mod.addresses = sorted(set(mod.addresses))
+
+
+def module_prefixes(mod):
+    """Module addresses a directory is instantiated at; "" is the root module
+    itself and None means no root reaches this child."""
+    if mod.role == "root":
+        return [""] + mod.addresses
+    return mod.addresses or [None]
+
+
+def deps_of(mod, toks):
+    declared = {(r[1], r[2]) for r in mod.resources if r[0] == "resource"}
+    declared_data = {(r[1], r[2]) for r in mod.resources if r[0] == "data"}
+    out = set()
+    for parts in traversals(toks):
+        if parts[0] == "data" and len(parts) >= 3 and (parts[1], parts[2]) in declared_data:
+            out.add(f"data.{parts[1]}.{parts[2]}")
+        elif len(parts) >= 2 and (parts[0], parts[1]) in declared:
+            out.add(f"{parts[0]}.{parts[1]}")
+    return sorted(out)
+
+
+def run_fmt(root):
+    tool = shutil.which("terraform") or shutil.which("tofu")
+    if tool is None:
+        return None, None, False
+    # The target is passed as an absolute resolved path so it can never be
+    # read as a flag; fmt prints flagged files under that path.
+    res = subprocess.run([tool, "fmt", "-check", "-recursive", "-no-color", str(root)], cwd=str(root),
+                         capture_output=True, text=True)
+    paths = set()
+    for ln in res.stdout.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        p = Path(ln)
+        try:
+            r = (p if p.is_absolute() else root / p).resolve().relative_to(root).as_posix()
+        except ValueError:
+            r = ln.replace("\\", "/")
+        parts = r.split("/")
+        if ".terraform" in parts or any(x.startswith("-") for x in parts):
+            continue
+        paths.add(r)
+    paths = sorted(paths)
+    note = Path(tool).name
+    failed = res.returncode != 0 and not paths
+    if failed or res.stderr.strip():
+        note += f" exited {res.returncode}: " + " ".join(res.stderr.split())[:300]
+    return paths, note, failed
+
+
+def brief(items, where, limit=10):
+    """Join at most `limit` items for the summary; the CSV holds the rest."""
+    head = ", ".join(items[:limit])
+    return head + (f", ... (+{len(items) - limit} more; see {where})" if len(items) > limit else "")
+
+
+def write_csv(out, name, header, rows):
+    with open(out / name, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="inventory.py",
+        description=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--root", default=".", help="checkout to inventory (default: .)")
+    ap.add_argument("--out", metavar="DIR", help="directory to create and write the CSVs into; "
+                    "without it only the summary is printed")
+    ap.add_argument("--validate", action="store_true",
+                    help="also run `terraform fmt -check -recursive` (read-only); exit 3 if no terraform/tofu")
+    args = ap.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        ap.error(f"--root {args.root!r} is not a directory")
+    out = None
+    skip = set()
+    if args.out:
+        out = Path(args.out).resolve()
+        if out.exists() and not out.is_dir():
+            ap.error(f"--out {args.out!r} exists and is not a directory")
+        skip.add(out)
+
+    fmt_paths, fmt_note, fmt_failed = None, None, False
+    if args.validate:
+        fmt_paths, fmt_note, fmt_failed = run_fmt(root)
+        if fmt_paths is None:
+            print("error: --validate needs terraform or tofu on PATH; neither was found", file=sys.stderr)
+            return 3
+
+    file_rows, modules, errors = build(root, skip)
+    edges = resolve_calls(modules, root)
+    cycles = find_cycles(modules, edges)
+    classify(modules, edges)
+
+    module_rows, backend_rows, provider_rows, block_rows, call_rows = [], [], [], [], []
+    resource_index, module_index = [], []
+    res_by_provider, data_by_provider = defaultdict(int), defaultdict(int)
+    cross_state = defaultdict(int)
+    for d in sorted(modules):
+        m = modules[d]
+        c = m.counts
+        module_rows.append((d, m.role, m.basis, m.confidence, ";".join(m.addresses), len(m.callers),
+                            ";".join(sorted(b[0] for b in m.backends)), ";".join(m.required_version),
+                            flag(m.lock_file), m.tf_files, c["resource"], c["data"], c["module"], c["variable"],
+                            c["output"], c["local_values"], c["provider"], c["moved"], c["import"], c["removed"]))
+        for b in m.backends:
+            backend_rows.append((d, *b))
+        if m.role == "root" and not m.backends:
+            backend_rows.append((d, "none_declared", "", "", ""))
+        for name, src, ver, aliases, f, ln in m.required:
+            provider_rows.append((d, "required", name, src, ver, aliases, "", f, ln))
+        for name, alias, f, ln in m.configs:
+            provider_rows.append((d, "config", name, "", "", alias, "", f, ln))
+        for addr, cons, ver, f, ln in m.locks:
+            provider_rows.append((d, "lock", "", addr, cons, "", ver, f, ln))
+        for f, ln, blk, typ, name, det in m.blocks:
+            block_rows.append((d, f, ln, blk, typ, name, det))
+        for r in m.resources:
+            kind, typ, name, prov, cfe, rules, toks, f, ln = r
+            if kind == "resource":
+                res_by_provider[prov.split(".")[0]] += 1
+            elif kind == "data":
+                data_by_provider[prov.split(".")[0]] += 1
+                if typ in ("terraform_remote_state", "tfe_outputs"):
+                    cross_state[typ] += 1
+            else:
+                continue
+            rt = f"data.{typ}" if kind == "data" else typ
+            deps = ";".join(deps_of(m, toks))
+            for pre in module_prefixes(m):
+                mp = "root" if pre == "" else (pre or "")
+                resource_index.append((mp, rt, name, prov, cfe, rules, deps, d, f, ln))
+        for call in m.calls:
+            call_rows.append((d, call["name"], call["source"], call["source_type"], call["version"], call["pin"],
+                              call["resolved"], call["cfe"], call["file"], call["line"]))
+            callee = modules.get(call["resolved"]) if call["resolved"] else None
+            for pre in module_prefixes(m):
+                addr = f"{pre}.module.{call['name']}" if pre else f"module.{call['name']}"
+                module_index.append((
+                    addr, call["resolved"], call["source"], call["source_type"],
+                    "" if call["source_type"] == "local" else call["version"], call["inputs"],
+                    callee.counts["output"] if callee else "",
+                    callee.counts["resource"] + callee.counts["data"] if callee else "",
+                    "", d, call["file"], call["line"],
+                ))
+
+    resource_index.sort(key=lambda r: (r[7], r[0], r[1], r[2], r[8], r[9]))
+    module_index.sort(key=lambda r: (r[9], r[0], r[10], r[11]))
+    summary = []
+    kinds = defaultdict(int)
+    for _, k in file_rows:
+        kinds[k] += 1
+    roots = [m for m in modules.values() if m.role == "root"]
+    children = [m for m in modules.values() if m.role == "child"]
+    calls_by_type = defaultdict(int)
+    unpinned = 0
+    for r in call_rows:
+        calls_by_type[r[3]] += 1
+        if r[5] == "none":
+            unpinned += 1
+
+    def fmt_counts(dct):
+        return ", ".join(f"{k}={dct[k]}" for k in sorted(dct)) or "none"
+
+    summary.append(f"terraform inventory of {root.as_posix()}")
+    summary.append(f"files: {len(file_rows)} ({fmt_counts(kinds)})")
+    summary.append(f"module directories: {len(modules)} (roots: {len(roots)}, of which INFERENCE: "
+                   f"{sum(1 for m in roots if m.confidence == 'INFERENCE')}; children: {len(children)})")
+    states = defaultdict(int)
+    for b in backend_rows:
+        if b[1] != "none_declared":
+            states[b[1]] += 1
+    summary.append(f"state units (backend/cloud blocks): {sum(states.values())} ({fmt_counts(states)}); "
+                   f"roots without one: {sum(1 for m in roots if not m.backends)}")
+    no_lock = sorted(m.dir for m in roots if not m.lock_file)
+    summary.append(f"lock files: {len(roots) - len(no_lock)} of {len(roots)} roots have .terraform.lock.hcl"
+                   + (f" (missing: {brief(no_lock, 'modules.csv')})" if no_lock else "")
+                   if roots else "lock files: no roots")
+    summary.append(f"cross-state references: {fmt_counts(cross_state)}")
+    summary.append(f"resources by provider: {fmt_counts(res_by_provider)}")
+    summary.append(f"data sources by provider: {fmt_counts(data_by_provider)}")
+    summary.append(f"module calls: {len(call_rows)} ({fmt_counts(calls_by_type)}); remote calls without a pin: {unpinned}")
+    if cycles:
+        summary.append("module call cycles: " + " | ".join(" -> ".join(c + (c[0],)) for c in cycles))
+    else:
+        summary.append("module call cycles: none")
+    fan_out = sorted(((len(m.calls), m.dir) for m in modules.values() if m.calls), key=lambda x: (-x[0], x[1]))
+    fan_in = sorted(((len(m.callers), m.dir) for m in modules.values() if m.callers), key=lambda x: (-x[0], x[1]))
+    summary.append("largest fan-out (calls per dir): " + (", ".join(f"{d}={n}" for n, d in fan_out[:5]) or "none"))
+    summary.append("largest fan-in (callers per dir): " + (", ".join(f"{d}={n}" for n, d in fan_in[:5]) or "none"))
+    dashed = sorted(p for p, k in file_rows if k == "skipped")
+    if dashed:
+        summary.append("UNREVIEWED (name starts with '-', not read): " + brief(dashed, "files.csv"))
+    orphans = sorted(m.dir for m in children if not m.addresses)
+    if orphans:
+        summary.append("children no root reaches (module_path blank): " + brief(orphans, "modules.csv"))
+    err_lines = [f"{f}:{ln} {msg}" if ln else f"{f} {msg}" for f, ln, msg in sorted(errors)]
+    summary.append(f"unparsed files: {len(errors)}" + "".join(f"\n  {e}" for e in err_lines[:20])
+                   + (f"\n  ... (+{len(err_lines) - 20} more; see errors.csv)" if len(err_lines) > 20 else ""))
+    if fmt_paths is not None:
+        summary.append(f"fmt -check ({fmt_note}): {len(fmt_paths)} file(s) need formatting"
+                       + "".join(f"\n  {p}" for p in fmt_paths[:20])
+                       + (f"\n  ... (+{len(fmt_paths) - 20} more; see fmt_check.csv)" if len(fmt_paths) > 20 else ""))
+
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        write_csv(out, "files.csv", ["path", "kind"], sorted(file_rows))
+        write_csv(out, "modules.csv", ["dir", "role", "role_basis", "role_confidence", "addresses", "callers",
+                                       "backend", "required_version", "lock_file", "tf_files", "resources",
+                                       "data_sources", "module_calls", "variables", "outputs", "locals",
+                                       "provider_configs", "moved", "import", "removed"], module_rows)
+        write_csv(out, "backends.csv", ["dir", "type", "file", "line", "settings"], sorted(backend_rows))
+        write_csv(out, "providers.csv", ["dir", "kind", "name", "source", "constraint", "alias", "locked_version",
+                                         "file", "line"],
+                  sorted(provider_rows, key=lambda r: (r[0], r[1], r[2], r[3], r[5], r[7], r[8])))
+        write_csv(out, "blocks.csv", ["dir", "file", "line", "block", "type", "name", "details"],
+                  sorted(block_rows, key=lambda r: (r[0], r[1], r[2])))
+        write_csv(out, "module_calls.csv", ["caller_dir", "name", "source", "source_type", "version", "pin",
+                                            "resolved_dir", "count_or_for_each", "file", "line"],
+                  sorted(call_rows, key=lambda r: (r[0], r[1], r[8], r[9])))
+        write_csv(out, "resource_index.csv", ["resource_type", "logical_name", "module_path", "provider",
+                                              "count_or_for_each", "lifecycle_rules", "dependencies_top"],
+                  [(r[1], r[2], r[0], r[3], r[4], r[5], r[6]) for r in resource_index])
+        write_csv(out, "module_index.csv", ["module", "path", "source", "source_type", "version", "inputs",
+                                            "outputs", "resources_managed", "purpose"],
+                  [r[:9] for r in module_index])
+        write_csv(out, "errors.csv", ["file", "line", "message"], sorted(errors))
+        names = ["files", "modules", "backends", "providers", "blocks", "module_calls", "resource_index",
+                 "module_index", "errors"]
+        if fmt_paths is not None:
+            write_csv(out, "fmt_check.csv", ["path"], [(p,) for p in fmt_paths])
+            names.append("fmt_check")
+        summary.append(f"CSVs written to {out.as_posix()}: " + ", ".join(f"{n}.csv" for n in names))
+    else:
+        summary.append("pass --out DIR to write the CSVs")
+
+    print("\n".join(summary))
+    return 1 if errors or fmt_paths or fmt_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

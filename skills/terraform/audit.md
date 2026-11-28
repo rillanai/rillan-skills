@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.4.0 -->
 # Terraform Audit Deep Dive
 
 Use this contract only for an explicitly requested deep, phased audit of Terraform
@@ -64,6 +64,23 @@ bullets) and `DONE`; it has no `NEXT`.
 - Phase 5 synthesizes, grades, prioritizes, and plans.
 
 ## PHASE 1 - Inventory + Entrypoints
+
+Start with the bundled inventory script, where `<skill-dir>` is the directory
+holding this pack's `SKILL.md` (`.claude/skills/terraform/` or
+`.agents/skills/terraform/` once installed). It only reads the checkout:
+
+```sh
+python3 <skill-dir>/scripts/inventory.py --root <repo> --out <tmp-dir> [--validate]
+```
+
+It prints totals and writes CSVs: `files`, `modules` (root/child role, basis, and
+`EVIDENCE`/`INFERENCE` label), `backends` (secrets redacted), `providers`
+(required, configured, locked), `blocks` (every top-level block with its key
+attributes), `module_calls` (call graph, source type, pin), and `errors`. Treat
+its output as source evidence, verify `INFERENCE` rows, and list unparsed or
+skipped files under `UNREVIEWED/INACCESSIBLE`. `--validate` adds a read-only
+`terraform fmt -check`. If the script cannot run, build the same inventory by
+reading every `.tf` file and the lock files directly.
 
 Produce a concise, directory-grouped inventory:
 
@@ -128,6 +145,11 @@ module,path,source,source_type,version,inputs,outputs,resources_managed,purpose
 - `inputs`, `outputs`, and `resources_managed` are numeric counts.
   `resources_managed` counts resource plus data blocks in the resolved module.
   Leave any unknown count blank and document the limitation.
+
+The Phase 1 script also writes both files with these headers; start from them,
+then fill `purpose`, complete blank counts and dependencies where you can prove
+them; with several roots, `module_path` alone does not say which root, so use
+`blocks.csv` (directory, file, line) to attribute rows.
 
 Use `resource_index.part01.csv` and `module_index.part01.csv` naming when chunked.
 Add a provider/cloud count summary without creating another artifact family.
