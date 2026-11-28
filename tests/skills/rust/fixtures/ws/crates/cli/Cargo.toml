@@ -1,0 +1,8 @@
+[package]
+name = "fixture-cli"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+fixture-core = { path = "../core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
