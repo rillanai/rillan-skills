@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.4.0 -->
 # Helm Audit Deep Dive
 
 ## Purpose
@@ -24,7 +24,7 @@ If no `graphify-out/` directory exists, ignore this section.
 This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every factual claim in an audit must come from a tool invocation, not inference. Read the template, values file, or helper before writing the finding.
-- Render charts with `helm template` against representative values files when behavior needs verification.
+- Render charts with `helm template` against representative values files when behavior needs verification. For lint/render evidence across every chart and values profile, run `python3 <skill-dir>/scripts/render_validate.py --root <repo> --json` (see `test.md`) and cite its rows.
 - Issue independent tool calls (inventory scans, multi-file reads, subchart walks) in parallel.
 - If evidence cannot be gathered, record it under `UNREVIEWED/INACCESSIBLE` rather than guessing.
 

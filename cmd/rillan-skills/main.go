@@ -271,6 +271,17 @@ func runList(args []string) error {
 		if len(modes) > 0 {
 			desc = "modes: " + strings.Join(modes, ", ")
 		}
+		var scripts []string
+		if se, err := fs.ReadDir(rillanskills.Skills, rillanskills.SkillsRoot+"/"+pack+"/scripts"); err == nil {
+			for _, e := range se {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".py") {
+					scripts = append(scripts, e.Name())
+				}
+			}
+		}
+		if len(scripts) > 0 {
+			desc += "; scripts: " + strings.Join(scripts, ", ")
+		}
 		fmt.Printf("%-12s %s\n", pack, desc)
 	}
 	return nil
