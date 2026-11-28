@@ -248,6 +248,10 @@ cross-tool standard that Codex, OpenCode and Copilot all read, so only Claude Co
 own copy: with several of them selected, each pack is written to `.agents/skills` once and
 recorded for each tool, and uninstalling one keeps the files while another still uses them.
 
+Some packs also ship helper scripts in `<pack>/scripts/` (stdlib Python 3.10+, read-only on
+your checkout) that a mode file runs for mechanical steps such as an audit inventory; they
+install executable beside the mode files and are removed with the pack.
+
 Each skill's `name` in `SKILL.md` matches its directory name: VS Code (Copilot) silently
 drops a skill whose name and directory differ, so the installer refuses a mismatched pack.
 

@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.1 -->
+<!-- version: 3.4.0 -->
 # Python Audit Mode
 
 ## Purpose
@@ -112,6 +112,15 @@ NEXT: <exact next phase name>
 
 ## Phase Rules
 
+### Inventory script (PHASES 1-2)
+`<skill-dir>` is the directory holding this pack's `SKILL.md` (`.claude/skills/python/` or `.agents/skills/python/` once installed). It ships `scripts/inventory.py` (Python 3.10+, stdlib `ast`; never imports the target). Run it first and build both phases on its CSVs:
+
+```bash
+python3 <skill-dir>/scripts/inventory.py --root <repo> --out <tmp>/py-audit [--exclude 'src/*/generated']
+```
+
+It writes `inventory.csv`, `entrypoints.csv`, `dependencies.csv`, `symbol_index.csv`, `module_index.csv`, and `unreviewed.csv` (already split into `.partNN.csv` at 500 rows) and prints totals. Exit 1 means some files could not be read or parsed (including `pyproject.toml`/`setup.cfg`): they are listed in `unreviewed.csv` and belong under `UNREVIEWED/INACCESSIBLE`. Rows it marks `INFERENCE` (framework apps, dynamic `__all__`, module names outside a package) stay `INFERENCE`. Purposes, importance tags, and config/secret sources remain your job. If the script cannot run, build the same tables by hand from file reads and `ast`/LSP evidence, keeping the column order below.
+
 ### PHASE 1 - Inventory + Entrypoints
 Produce:
 - repository inventory grouped by directory
@@ -126,6 +135,11 @@ Produce:
 Produce exactly:
 - `symbol_index.csv`
 - `module_index.csv`
+
+Header rows (as the script writes them; it leaves `callers`/`callees` blank, fill only from LSP or pyright evidence):
+
+- `symbol_index.csv`: `path,module,qualname,kind,role,visibility,visibility_basis,line,end_line,signature,decorators,docstring,annotations,callers,callees`
+- `module_index.csv` (module and package rows): `kind,name,path,role,name_basis,parse,lines,items,public,private,classes,functions,methods,constants,tests,fixtures,annotated,annotatable,annotated_share,documented,documentable,has_all,has_main_block`
 
 Rules:
 - include functions, methods, classes, properties, fixtures, tests, `__init__`, and `__main__`
