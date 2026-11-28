@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # GitOps Mode
 
 ## Purpose
@@ -15,12 +15,12 @@ This skill is platform-agnostic across the two dominant tools (**Argo CD** and *
 - Keep organization-specific context (tool choice, cluster topology, target environments, secret store) in the invoking prompt.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the config repo (not just the app repo) before proposing changes. In GitOps, the config repo is the source of truth and where most deploy bugs live.
 - Run `kustomize build` / `helm template` on the rendered output; verify the change produces the intended manifest before committing.
 - For Argo CD: use `argocd app diff` and `argocd app get` to compare desired vs. live state. For Flux: `flux diff kustomization`, `kustomize build | kubectl diff -f -`.
-- Issue independent tool calls (reading multiple environments, scanning for references, checking sync status) in parallel.
+- Issue independent tool calls (reading multiple environments, scanning for references, checking sync status) in parallel when your host supports it; otherwise run them sequentially.
 - Never `kubectl apply` directly in production — any change must go through Git. If the investigation requires a live-cluster action, do it read-only (`kubectl get`, `kubectl describe`).
 
 ## Core Principles
