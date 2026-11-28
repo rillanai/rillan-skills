@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Azure DevOps Pipelines Mode
 
 ## Purpose
@@ -16,7 +16,7 @@ This skill is the ADO specialization layer. Pair it with `core.md` for platform-
 - Classic UI pipelines are out of scope except to migrate them to YAML.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read `azure-pipelines.yml` and every file under `pipelines/` or `.azure/` before proposing changes. ADO pipelines commonly use `extends` and `template:` across multiple files.
 - Validate YAML with `az pipelines validate` or trigger a dry run on a feature branch — the expression engine has sharp edges that linters don't catch.

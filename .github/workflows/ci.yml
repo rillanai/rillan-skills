@@ -120,6 +120,33 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  skill-scripts:
+    name: Skill scripts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Helper scripts ship to every platform the installer supports.
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # The floor bundled scripts are written to (AGENTS.md).
+          python-version: "3.10"
+      # Several helpers drive the Go toolchain; tests for tools that are not
+      # installed (cargo, helm, kubeconform, ...) skip.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Script tests
+        shell: bash
+        run: python -m unittest discover -s tests/skills -t . -v
+
   staticcheck:
     name: Staticcheck
     runs-on: ubuntu-24.04
@@ -167,7 +194,7 @@ jobs:
 
   summary:
     name: CI summary
-    needs: [lint, fmt, test, staticcheck, vuln, build]
+    needs: [lint, fmt, test, skill-scripts, staticcheck, vuln, build]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -182,6 +209,7 @@ jobs:
           STATICCHECK_RESULT: ${{ needs.staticcheck.result }}
           VULN_RESULT: ${{ needs.vuln.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          SCRIPTS_RESULT: ${{ needs.skill-scripts.result }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -196,4 +224,5 @@ jobs:
             echo "| staticcheck | ${STATICCHECK_RESULT} |"
             echo "| vuln        | ${VULN_RESULT} |"
             echo "| build       | ${BUILD_RESULT} |"
+            echo "| scripts     | ${SCRIPTS_RESULT} |"
           } >> "$GITHUB_STEP_SUMMARY"

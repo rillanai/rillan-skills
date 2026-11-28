@@ -24,7 +24,7 @@ tasks:
     sources:
       - "**/*.go"
       - go.mod
-      - "skills/*/*.skill.md"
+      - "skills/**/*"
     generates:
       - "{{.BIN}}"
 
@@ -70,13 +70,19 @@ tasks:
     cmds:
       - go test -race -coverprofile=coverage.out -covermode=atomic ./...
 
+  scripts:test:
+    desc: Run the tests for the helper scripts bundled in skill packs (Python 3.10+)
+    cmds:
+      - python3 -m unittest discover -s tests/skills -t . -v
+
   ci:
-    desc: Run the same checks CI runs (lint, fmt, vet, test, staticcheck, vuln, build)
+    desc: Run the same checks CI runs (lint, fmt, vet, test, scripts:test, staticcheck, vuln, build)
     cmds:
       - task: lint
       - task: fmt-check
       - task: vet
       - task: test
+      - task: scripts:test
       - task: staticcheck
       - task: vuln
       - task: build
