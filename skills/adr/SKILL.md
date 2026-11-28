@@ -6,7 +6,7 @@ description: Use to author, review, or supersede Architecture Decision Records (
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # ADR Mode
 
 ## Purpose
@@ -21,11 +21,11 @@ An ADR captures a single architecturally significant decision, the constraints t
 - When this skill conflicts with casual convenience, follow this skill.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Before writing a new ADR, list existing ADRs and read the ones that touch adjacent decisions. Supersession chains matter.
 - Ground every claim in evidence: read the code, config, incident, or issue that motivated the decision rather than paraphrasing from memory.
-- Issue independent tool calls (directory listing, multiple ADR reads, related code inspection) in parallel.
+- Issue independent tool calls (directory listing, multiple ADR reads, related code inspection) in parallel when your host supports it; otherwise run them sequentially.
 - When the ADR proposes a change, verify the described current state by inspecting the actual files — do not describe a state you have not seen.
 
 ## When To Use

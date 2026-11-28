@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Kubernetes Migration Planning
 
 ## Purpose
@@ -13,11 +13,11 @@ If a graphify knowledge graph (`graphify-out/`) is present, use `graphify query`
 If no `graphify-out/` directory exists, ignore this section.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Inventory affected resources with `kubectl api-resources`, `kubectl explain`, and repo-wide searches before proposing a plan.
 - Diff rendered manifests between source and target with `kustomize build` or `kubectl diff`; inspect the output directly.
-- Issue independent tool calls (scanning overlays, checking CRDs, inspecting controller versions) in parallel.
+- Issue independent tool calls (scanning overlays, checking CRDs, inspecting controller versions) in parallel when your host supports it; otherwise run them sequentially.
 - For storage, selector, or immutable-field changes, verify the required cutover path by reading controller behavior rather than assuming.
 
 ## Migration Concerns

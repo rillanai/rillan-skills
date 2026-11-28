@@ -20,11 +20,11 @@ This mode exists because audit work has materially different output constraints,
 - Use this skill phase by phase. Do not treat it as permission to compress the whole audit into one response.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every factual claim in an audit must come from a tool invocation, not inference. Read the file, search the symbol, or run the command before writing the finding.
 - Prefer structural or type-aware tooling (LSP, `pyright`, `mypy`) for references and call graphs; fall back to text search only when it is not available.
-- Issue independent tool calls in parallel: inventory scans, symbol lookups, and multi-file reads should be batched.
+- Issue independent tool calls in parallel when your host supports it, otherwise sequentially: inventory scans, symbol lookups, and multi-file reads should be batched.
 - If evidence cannot be gathered, record it under `UNREVIEWED/INACCESSIBLE` rather than guessing.
 
 ## When To Use

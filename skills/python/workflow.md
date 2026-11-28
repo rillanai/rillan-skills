@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # Python Engineering Workflow
 
 ## Purpose
@@ -16,11 +16,11 @@ This skill is the execution layer for Python work. It pairs with `policy.md`, wh
 - Prefer repository-specific commands, framework conventions, and tooling when they are explicit.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Invoke tools to gather evidence; do not narrate or infer what a tool would show.
 - Prefer structural or type-aware tooling (LSP, `pyright`, `mypy --no-color`) when available; fall back to text search only when it is not.
-- Issue independent tool calls in parallel rather than sequentially.
+- Issue independent tool calls in parallel when your host supports it; otherwise run them sequentially.
 - If a claim can be verified by running a command, reading a file, or inspecting a symbol, verify it before asserting it.
 
 ## Operating Stance

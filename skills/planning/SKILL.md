@@ -6,7 +6,7 @@ description: Use to break an ambiguous request, vague goal, or large change into
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # Task Decomposition Mode
 
 ## Purpose
@@ -21,10 +21,10 @@ This skill is tool- and stack-agnostic. It defines how to decompose work, not ho
 - Hand off each planned step to the appropriate execution-mode skill; this skill does not implement.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the relevant code, config, and prior art before decomposing. Plans written from memory drift from reality fast.
-- Issue independent tool calls (reading multiple files, scanning for callers, checking CI) in parallel.
+- Issue independent tool calls (reading multiple files, scanning for callers, checking CI) in parallel when your host supports it; otherwise run them sequentially.
 - When estimating blast radius, grep for consumers rather than guessing.
 - If the plan depends on facts you have not verified, mark them as assumptions in the output, not as certainties.
 
