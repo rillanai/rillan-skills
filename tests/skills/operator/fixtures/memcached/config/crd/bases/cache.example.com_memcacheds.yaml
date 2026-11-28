@@ -1,0 +1,43 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: memcacheds.cache.example.com
+spec:
+  group: cache.example.com
+  names:
+    kind: Memcached
+    listKind: MemcachedList
+    plural: memcacheds
+    singular: memcached
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Memcached is the Schema for the memcacheds API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value.
+            type: string
+          spec:
+            description: MemcachedSpec defines the desired state of Memcached, wrapped
+              onto a continuation line the way older YAML emitters do.
+            properties:
+              size:
+                default: 3
+                minimum: 1
+                type: integer
+            type: object
+            x-kubernetes-validations:
+            - message: size is at most 5
+              rule: self.size <= 5
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

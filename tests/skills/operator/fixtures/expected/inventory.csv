@@ -1,0 +1,9 @@
+kind,path,name,roles,go_files,generated_files,test_files,objects
+manifest,config/crd/bases/cache.example.com_memcacheds.yaml,,crd,,,,CustomResourceDefinition/memcacheds.cache.example.com
+manifest,config/crd/patches/webhook_in_memcacheds.yaml,,crd,,,,CustomResourceDefinition/memcacheds.cache.example.com
+manifest,config/policy/size.yaml,,admission_policy;admission_policy_binding,,,,ValidatingAdmissionPolicy/memcached-size.example.com;ValidatingAdmissionPolicyBinding/memcached-size-binding
+manifest,config/webhook/manifests.yaml,,webhook_config,,,,MutatingWebhookConfiguration/mutating-webhook-configuration
+package,api/v1alpha1,example.com/memcached/api/v1alpha1,api,3,1,0,
+package,cmd,example.com/memcached/cmd,entrypoint,1,0,0,
+package,internal/controller,example.com/memcached/internal/controller,controller,1,0,1,
+package,internal/webhook/v1alpha1,example.com/memcached/internal/webhook/v1alpha1,webhook,1,0,0,

@@ -1,0 +1,4 @@
+value,usage,function,file,line,basis
+cache.example.com/finalizer,AddFinalizer,MemcachedReconciler.Reconcile,internal/controller/memcached_controller.go,32,exact
+cache.example.com/finalizer,ContainsFinalizer,MemcachedReconciler.Reconcile,internal/controller/memcached_controller.go,31,exact
+cache.example.com/finalizer,const memcachedFinalizer,,internal/controller/memcached_controller.go,17,INFERENCE
