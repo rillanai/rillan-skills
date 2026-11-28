@@ -465,8 +465,8 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--root", default=".", help="Go module checkout to inventory (default: .)")
-    ap.add_argument("--out", metavar="DIR", help="directory to create and write the CSV artifacts into "
-                    "(existing artifacts of the same names are replaced)")
+    ap.add_argument("--out", metavar="DIR", help="directory for the CSV artifacts, created if missing; in an "
+                    "existing DIR only this script's outputs (and their .partNNN chunks) are replaced")
     ap.add_argument("--rows-per-part", type=int, default=ROWS_PER_PART, metavar="N",
                     help=f"maximum data rows per CSV part (default: {ROWS_PER_PART})")
     ap.add_argument("--no-deadcode", action="store_true", help="do not run `deadcode` even if it is on PATH")

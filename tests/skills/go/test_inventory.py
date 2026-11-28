@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.skills._util import require_tools, run_script, script_path
+from tests.skills._util import load_script, require_tools, run_script, script_path
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "basic"
 SCRIPT = "inventory.py"
@@ -146,11 +146,14 @@ class InventoryTest(unittest.TestCase):
         out = self.tmp / "out"
         out.mkdir()
         (out / "function_index.csv").write_text("stale\n", encoding="utf-8")
+        (out / "notes.txt").write_text("keep\n", encoding="utf-8")
+        (out / "function_index_notes.csv").write_text("keep\n", encoding="utf-8")
         res, _ = self.inventory()
         whole = read_csv(out / "function_index.csv")
         res, _ = self.inventory("--rows-per-part", "5")
         self.assertEqual(res.returncode, 0, res.stderr)
-        names = sorted(p.name for p in out.glob("function_index*.csv"))
+        self.assertFalse((out / "function_index.csv").exists())
+        names = sorted(p.name for p in out.glob("function_index.part*.csv"))
         self.assertEqual(names, ["function_index.part001.csv", "function_index.part002.csv", "function_index.part003.csv"])
         parts = [read_csv(out / n) for n in names]
         self.assertEqual([len(p) - 1 for p in parts], [5, 5, 2])
@@ -158,6 +161,9 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(p[0], whole[0])
         self.assertEqual([r for p in parts for r in p[1:]], whole[1:])
         self.assertIn("- function_index.part003.csv: 2 rows", res.stdout.splitlines())
+        # Only the script's own outputs are replaced in an existing --out.
+        self.assertEqual((out / "notes.txt").read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual((out / "function_index_notes.csv").read_text(encoding="utf-8"), "keep\n")
 
     def test_skips_flag_like_paths(self):
         require_tools("go")
@@ -201,6 +207,30 @@ class InventoryTest(unittest.TestCase):
                              env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 3, res.stderr)
         self.assertIn("`go` is not on PATH", res.stderr)
+
+
+class HelperTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_script("go", SCRIPT)
+
+    def test_flag_like(self):
+        self.assertTrue(self.mod.flag_like("-x/a.go"))
+        self.assertTrue(self.mod.flag_like("a/--b/c.go"))
+        self.assertFalse(self.mod.flag_like("a/b-c/d.go"))
+
+    def test_func_kind(self):
+        kind = self.mod.func_kind
+        self.assertEqual(kind({"name": "Testify", "recv": ""}, "x", True), "func")
+        self.assertEqual(kind({"name": "Test_x", "recv": ""}, "x", True), "test")
+        self.assertEqual(kind({"name": "TestMain", "recv": ""}, "x", True), "testmain")
+        self.assertEqual(kind({"name": "FuzzParse", "recv": ""}, "x", True), "fuzz")
+        self.assertEqual(kind({"name": "TestX", "recv": ""}, "x", False), "func")
+        self.assertEqual(kind({"name": "main", "recv": ""}, "lib", False), "func")
+        self.assertEqual(kind({"name": "main", "recv": "T"}, "main", False), "method")
+
+    def test_is_std(self):
+        self.assertTrue(self.mod.is_std("net/http"))
+        self.assertFalse(self.mod.is_std("example.com/x"))
 
 
 if __name__ == "__main__":
