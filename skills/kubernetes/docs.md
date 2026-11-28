@@ -1,18 +1,18 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Kubernetes Documentation Guidance
 
 ## Purpose
 Use this skill when documenting Kubernetes resources, deployment flows, operational runbooks, or platform conventions.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the manifests, overlays, and patches before documenting them; do not write documentation from memory.
 - Verify example commands by running `kustomize build`, `kubectl apply --dry-run=server`, or `kubeconform` where practical.
-- Issue independent tool calls (reading multiple overlays, scanning for resources) in parallel.
+- Issue independent tool calls (reading multiple overlays, scanning for resources) in parallel when your host supports it; otherwise run them sequentially.
 - Cite the manifest path and resource name when describing behavior — paraphrased docs drift fastest.
 
 ## Scope

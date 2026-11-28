@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Kubernetes Development Guidance
 
 ## Purpose
@@ -14,11 +14,11 @@ Use this skill when writing, modifying, or reviewing Kubernetes manifests, workl
 - Match the repository's existing tooling (Kustomize, kpt, server-side apply, GitOps) rather than introducing new mechanisms.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Invoke tools to read manifests, overlays, and patches; do not describe what you would do.
 - Run `kustomize build`, `kubectl diff`, or `kubectl apply --dry-run=server` yourself — do not claim a change is safe without tool output.
-- Issue independent tool calls (reading multiple overlays, inspecting related RBAC/ConfigMaps) in parallel.
+- Issue independent tool calls (reading multiple overlays, inspecting related RBAC/ConfigMaps) in parallel when your host supports it; otherwise run them sequentially.
 - Before changing selectors, labels, or immutable fields, grep for consumers (Services, HPAs, NetworkPolicies, PDBs) to scope blast radius.
 
 ## Core Principles
