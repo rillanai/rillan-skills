@@ -38,8 +38,8 @@ func TestLoadPacks(t *testing.T) {
 		t.Fatalf("want 2 packs (absent skipped), got %d", len(packs))
 	}
 	gp := packs[0]
-	if gp.Name != "go" || gp.Version != "3.0.0" {
-		t.Errorf("go pack: name=%q version=%q", gp.Name, gp.Version)
+	if gp.Name != "go" {
+		t.Errorf("go pack: name=%q", gp.Name)
 	}
 	if len(gp.Modes) != 2 {
 		t.Fatalf("go pack: want 2 modes, got %d", len(gp.Modes))

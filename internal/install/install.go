@@ -70,8 +70,13 @@ type Options struct {
 	Global bool
 	// Home is the user's home directory used to resolve global paths. Empty
 	// means resolve via os.UserHomeDir() (overridable mainly for tests).
-	Home   string
-	Logger func(format string, args ...any)
+	Home string
+	// Version and Commit are the rillan-skills release being installed; they
+	// are stamped into each pack's skill.lock.yaml. Empty Version means a
+	// local build ("dev").
+	Version string
+	Commit  string
+	Logger  func(format string, args ...any)
 }
 
 // SkillsDir returns the directory under which a tool's per-pack skill
@@ -148,6 +153,20 @@ func (l legacyLayout) router(pack string) string {
 	return filepath.Join(l.path(pack), routerFile)
 }
 
+// managed reports whether the pack installed in this layout was written by
+// rillan-skills: a pack directory with a valid skill.lock.yaml, or (installs
+// predating the lock, including the old single-file OpenCode agents) a router
+// carrying a version marker.
+func (l legacyLayout) managed(pack string) bool {
+	if !l.singleFile {
+		if lk, err := readLock(l.path(pack), pack); err == nil && lk != nil {
+			return true
+		}
+	}
+	_, ok := readVersion(l.router(pack))
+	return ok
+}
+
 // ManualHint returns guidance for tools the installer cannot target directly,
 // or "" when the tool is supported.
 func ManualHint(t Tool) string {
@@ -166,10 +185,9 @@ type ModeFile struct {
 // Pack is one resolved skill pack ready to be installed: a router plus its
 // bundled mode files and helper scripts.
 type Pack struct {
-	Name    string // directory name, e.g. "go"
-	Version string // from the router's version comment, "" if absent
-	Router  []byte // contents of SKILL.md
-	Modes   []ModeFile
+	Name   string // directory name, e.g. "go"
+	Router []byte // contents of SKILL.md
+	Modes  []ModeFile
 	// Scripts are the pack's `scripts/<name>.py` helpers, installed
 	// executable under the pack directory's scripts/ subdirectory.
 	Scripts []ModeFile
@@ -191,6 +209,9 @@ func Run(efs fs.FS, opts Options) (int, error) {
 	}
 	if len(opts.Tools) == 0 {
 		opts.Tools = []Tool{ToolClaude}
+	}
+	if opts.Version == "" {
+		opts.Version = DevVersion
 	}
 	if opts.Global {
 		if opts.Home == "" {
@@ -286,7 +307,8 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 	// release at a since-changed path: write the new location, then remove
 	// the recorded old files.
 	moving := prev != nil && hasFileOutside(prev.Files, relDest)
-	entry := Entry{Tool: string(t), Pack: p.Name, Version: p.Version, Files: files}
+	version := r.opts.Version
+	entry := Entry{Tool: string(t), Pack: p.Name, Version: version, Files: files}
 
 	if by, ok := r.current[dest]; ok {
 		log("[=] %s/%s: shares %s with %s — already current", t, p.Name, dest, by)
@@ -318,37 +340,71 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 		return nil
 	}
 
-	// The manifest is the authoritative record; fall back to the installed
-	// router's version marker for installs predating it or written by a tool
-	// sharing this directory.
-	recorded := ""
-	if prev != nil {
-		recorded = prev.Version
+	lock, lockErr := readLock(dest, p.Name)
+	if lockErr != nil {
+		log("[!] %s/%s: %v — treating the install as unrecorded", t, p.Name, lockErr)
+		lock = nil
 	}
-	if recorded == "" {
-		if existing, ok := readVersion(marker); ok {
-			recorded = existing
+	installed := ""
+	if lock != nil {
+		installed = lock.Spec.Version
+	} else if v, ok := readVersion(marker); ok {
+		installed = "pack " + v // pre-lock install: its own pack version, not a release
+	}
+
+	// A valid lock at the destination protects it whether this tool is
+	// updating in place or moving an old install into a directory another
+	// tool already owns: local edits and a newer release both win unless
+	// --force.
+	if lock != nil && !r.opts.Force {
+		if edited := modifiedFiles(dest, lock); len(edited) > 0 {
+			log("[!] %s/%s: %d installed file(s) changed since install (%s) — skipping to keep your edits (use --force to overwrite)", t, p.Name, len(edited), strings.Join(edited, ", "))
+			return nil
+		}
+		if isRelease(lock.Spec.Version) && isRelease(version) && compareSemver(trimV(version), trimV(lock.Spec.Version)) < 0 {
+			log("[!] %s/%s: installed by newer rillan-skills %s than this %s — skipping (use --force to downgrade)", t, p.Name, lock.Spec.Version, version)
+			return nil
 		}
 	}
-	kind := classify(recorded, p.Version)
-	if !r.opts.Force && !moving && kind == changeSame && p.Version != "" {
-		log("[=] %s/%s: up-to-date (v%s)", t, p.Name, p.Version)
+
+	// Unchanged content: leave the files, but bring the lock and this tool's
+	// manifest entry up to date (release, and the recorded file list, so a
+	// file a sharing tool already dropped is deleted rather than forgotten).
+	if lock != nil && !moving && !r.opts.Force && sameDigests(lock.Spec.Digests, p.digests()) {
 		r.current[dest] = t
-		if prev == nil && !r.opts.DryRun {
-			// Already on disk (via a sharing tool or a pre-manifest install):
-			// record it so update and uninstall see it for this tool too.
-			r.man.upsert(entry)
-			r.dirty = true
+		if lock.Spec.Version == version && prev != nil && prev.Version == version && sameFileList(prev.Files, files) {
+			log("[=] %s/%s: up-to-date (%s)", t, p.Name, version)
+			return nil
 		}
+		if lock.Spec.Version != version {
+			log("[=] %s/%s: content unchanged — recorded as %s (was %s)", t, p.Name, version, lock.Spec.Version)
+		} else {
+			log("[=] %s/%s: content unchanged (%s) — refreshing the manifest record", t, p.Name, version)
+		}
+		if r.opts.DryRun {
+			return nil
+		}
+		if lock.Spec.Version != version {
+			if err := r.writeLock(dest, p); err != nil {
+				return fmt.Errorf("install %s: %w", p.Name, err)
+			}
+		}
+		if prev != nil {
+			r.removeStale(t, p.Name, prev.Files, files, relDest)
+		}
+		r.man.upsert(entry)
+		r.dirty = true
 		return nil
 	}
-	if !r.opts.Force && kind == changeDown {
-		log("[!] %s/%s: installed v%s is newer than bundled v%s — skipping (use --force to downgrade)", t, p.Name, recorded, p.Version)
-		return nil
-	}
-	verb := changeVerb(kind, recorded, p.Version)
-	if moving && kind == changeSame {
-		verb = fmt.Sprintf("moved v%s", p.Version)
+
+	verb := fmt.Sprintf("installed %s", version)
+	switch {
+	case moving:
+		verb = fmt.Sprintf("moved, now %s", version)
+	case installed != "" && installed == version:
+		verb = fmt.Sprintf("reinstalled %s", version)
+	case installed != "":
+		verb = fmt.Sprintf("updated %s -> %s", installed, version)
 	}
 	if r.opts.DryRun {
 		if moving {
@@ -362,6 +418,9 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 	if err := writePack(base, p); err != nil {
 		return fmt.Errorf("install %s: %w", p.Name, err)
 	}
+	if err := r.writeLock(dest, p); err != nil {
+		return fmt.Errorf("install %s: %w", p.Name, err)
+	}
 	r.current[dest] = t
 	log("[+] %s/%s %s -> %s", t, p.Name, verb, marker)
 	if moving {
@@ -373,6 +432,15 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 	r.dirty = true
 	r.count++
 	return nil
+}
+
+// writeLock writes the pack's skill.lock.yaml for the release being installed.
+func (r *runner) writeLock(dest string, p Pack) error {
+	b, err := marshalLock(newLock(p, r.opts.Version, r.opts.Commit))
+	if err != nil {
+		return err
+	}
+	return writeFile(lockPath(dest), b)
 }
 
 // removeStale deletes files a previous install of (t, pack) recorded inside
@@ -466,20 +534,6 @@ func writePack(base string, p Pack) error {
 	return nil
 }
 
-// changeVerb renders a human status for an install action.
-func changeVerb(kind changeKind, recorded, bundled string) string {
-	switch kind {
-	case changeUpgrade:
-		return fmt.Sprintf("upgraded %s->%s", recorded, bundled)
-	case changeDown:
-		return fmt.Sprintf("downgraded %s->%s", recorded, bundled)
-	case changeSame:
-		return fmt.Sprintf("reinstalled v%s", bundled)
-	default:
-		return fmt.Sprintf("installed v%s", bundled)
-	}
-}
-
 // packFiles lists the absolute files a pack writes under base, for the manifest.
 func packFiles(base string, p Pack) []string {
 	dir := InstalledPath(base, p.Name)
@@ -490,7 +544,7 @@ func packFiles(base string, p Pack) []string {
 	for _, s := range p.Scripts {
 		files = append(files, filepath.Join(dir, scriptsDir, s.Name))
 	}
-	return files
+	return append(files, lockPath(dir))
 }
 
 // relFiles converts absolute paths to slash-relative paths under root for
@@ -522,6 +576,19 @@ func hasFileOutside(files []string, dir string) bool {
 		}
 	}
 	return false
+}
+
+// sameFileList reports whether two recorded file lists hold the same paths.
+func sameFileList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, f := range a {
+		if !contains(b, f) {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(list []string, s string) bool {
@@ -616,7 +683,6 @@ func loadPacks(efs fs.FS, names []string) ([]Pack, error) {
 			}
 			if e.Name() == routerFile {
 				p.Router = body
-				p.Version = parseVersion(body)
 				continue
 			}
 			modes = append(modes, ModeFile{Name: e.Name(), Contents: body})
@@ -695,10 +761,13 @@ func parseVersion(body []byte) string {
 	return ""
 }
 
-// managedOnDisk reports whether the pack's router at base carries a version
-// marker, identifying an install by this tool (including installs that predate
-// the manifest).
+// managedOnDisk reports whether the pack directory at base was installed by
+// this tool: it holds a valid skill.lock.yaml, or (installs predating the
+// lock) its router carries a version marker.
 func managedOnDisk(base, pack string) bool {
+	if l, err := readLock(InstalledPath(base, pack), pack); err == nil && l != nil {
+		return true
+	}
 	_, ok := readVersion(routerDest(base, pack))
 	return ok
 }

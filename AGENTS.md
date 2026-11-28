@@ -50,13 +50,16 @@ Keep Markdown direct and tool-oriented. Use short sections, imperative guidance,
 - `name:` + `description:` YAML frontmatter (router `SKILL.md` only)
 - `<!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->`
 - `<!-- SPDX-License-Identifier: Apache-2.0 -->`
-- `<!-- version: X.Y.Z -->` (the router's version drives install idempotency for the whole pack)
+
+Skill files carry no version: a pack's version is the rillan-skills release it ships in,
+stamped at install time into the pack's `skill.lock.yaml` with a digest per file (see the
+README "Versioning" section). Never add version text to skill files.
 
 For Go code, follow standard `gofmt` + `go vet` conventions. Keep `cmd/rillan-skills/main.go` thin; put real logic in `internal/`.
 
 ### Pack helper scripts
 
-A pack may ship helper scripts in `skills/<pack>/scripts/`. They install executable under the pack directory, are recorded in the manifest like mode files, and are removed on uninstall or when a later version drops them. Add one only for a step with one right answer and a fixed output shape — an inventory, a count, a render-and-validate loop — where doing it by hand is slow or error-prone. Judgment stays in the Markdown.
+A pack may ship helper scripts in `skills/<pack>/scripts/`. They install executable under the pack directory, are recorded in the manifest like mode files, are covered by the pack's `skill.lock.yaml` digests, and are removed on uninstall or when a later release drops them. Add one only for a step with one right answer and a fixed output shape — an inventory, a count, a render-and-validate loop — where doing it by hand is slow or error-prone. Judgment stays in the Markdown.
 
 - **Form.** Top-level `scripts/<name>.py` only (lowercase, `[a-z0-9_-]`); the installer rejects anything else. First line `#!/usr/bin/env python3`, then the SPDX comment headers and a module docstring. Python 3.10+ standard library only, so it runs unchanged on Linux, macOS and Windows: `pathlib` for paths, `subprocess` with an argument list (never `shell=True`). Pass repository paths to tools as absolute resolved paths, and skip discovered paths with a component starting with `-`, so a hostile directory name can never be read as a flag.
 - **Safety.** Read the target checkout; write only to stdout, to an `--out DIR` (created if missing), or to a temporary directory it removes before exiting (e.g. a generated helper program for `go run`). In an existing `--out`, replace only the files the script itself writes (its named outputs and their `.partNN` chunks); never delete anything else there. A toolchain's own caches (the Go build cache, the cargo registry) are fine, but build output never lands in the checkout: point it at the temp directory (`CARGO_TARGET_DIR`, `go build -o`). Run toolchains offline, read-only and pinned to what is installed; a missing module or crate is reported, not fetched. For Go that means `GOPROXY=off GOSUMDB=off GONOPROXY= GONOSUMDB= GOPRIVATE= GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly` (overriding the user's own `GOFLAGS`), and a `go run` helper built for the host (`GOOS`/`GOARCH` from `GOHOSTOS`/`GOHOSTARCH`); for cargo, `--offline` (and `--locked` when anything would write `Cargo.lock`). No network access, no edits to the repository, no installs. A tool the script drives may fetch on its own (kubeconform schemas, `helm dependency build`) only when `--help` says so and an offline route exists (a flag that skips the step or points at local data). A flag that compiles the target (e.g. running clippy, which executes `build.rs` and proc macros) runs repository code: keep it off by default and say so in `--help`, the summary and the skill text. External tools (`go`, `cargo`, `helm`, `kustomize`, `kubeconform`, …) are optional: find them with `shutil.which`, and if one is missing, say which and exit 3.
@@ -67,7 +70,7 @@ A pack may ship helper scripts in `skills/<pack>/scripts/`. They install executa
 
 ## Testing Guidelines
 
-Run `task ci` (or at minimum `task vet` and `task test`) before sending changes. The installer and detector are covered by unit tests in `internal/install/` and `internal/detect/`; keep them green and add cases for new behavior. When editing skill files, confirm the `<!-- version: X.Y.Z -->` header is preserved, that mode files stay frontmatter-free, and that cross-references use the path form (same-pack `policy.md`, cross-pack `cicd/core.md`). For installer changes, exercise both `task detect` (against this repo) and a `--dry-run install --target <repo>` against a representative sample.
+Run `task ci` (or at minimum `task vet` and `task test`) before sending changes. The installer and detector are covered by unit tests in `internal/install/` and `internal/detect/`; keep them green and add cases for new behavior. When editing skill files, confirm that mode files stay frontmatter-free, and that cross-references use the path form (same-pack `policy.md`, cross-pack `cicd/core.md`). For installer changes, exercise both `task detect` (against this repo) and a `--dry-run install --target <repo>` against a representative sample.
 
 ## Commit & Pull Request Guidelines
 

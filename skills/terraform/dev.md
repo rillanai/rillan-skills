@@ -1,7 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
 # Terraform Development
 
 Use this mode to author or review Terraform or OpenTofu configuration. Follow explicit repository conventions first. Keep changes small enough that a reviewer can connect each configuration change to its plan effect.

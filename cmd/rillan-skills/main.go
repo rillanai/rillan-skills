@@ -31,6 +31,9 @@ import (
 // -ldflags "-X main.version=...". Defaults to "dev" for local builds.
 var version = "dev"
 
+// commit is the source commit of a release build, set via -ldflags "-X main.commit=...". Empty for local builds.
+var commit = ""
+
 const usage = `rillan-skills — project-scoped skill installer
 
 Usage:
@@ -207,13 +210,15 @@ func runInstall(args []string) error {
 	}
 	printPackList(packs, reasons)
 	count, err := install.Run(rillanskills.Skills, install.Options{
-		Target: c.target,
-		Tools:  tools,
-		Packs:  packs,
-		DryRun: c.dryRun,
-		Force:  c.force,
-		Global: c.global,
-		Logger: func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
+		Version: version,
+		Commit:  commit,
+		Target:  c.target,
+		Tools:   tools,
+		Packs:   packs,
+		DryRun:  c.dryRun,
+		Force:   c.force,
+		Global:  c.global,
+		Logger:  func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
 	})
 	if err != nil {
 		return err
@@ -400,9 +405,11 @@ func runUpdate(args []string) error {
 	}
 
 	opts := install.Options{
-		DryRun: *dryRun,
-		Force:  *force,
-		Logger: func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
+		Version: version,
+		Commit:  commit,
+		DryRun:  *dryRun,
+		Force:   *force,
+		Logger:  func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
 	}
 	if isGlobal {
 		opts.Global = true

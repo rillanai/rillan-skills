@@ -1,7 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
 # Terraform Documentation
 
 Use this mode to create or review module READMEs, root-module/operator guidance, or generated Terraform references. Document observed behavior from HCL, callers, workflows, backend configuration, tests, and existing repository conventions. Do not infer resources, defaults, permissions, or procedures from names alone.

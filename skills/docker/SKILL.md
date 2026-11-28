@@ -6,7 +6,6 @@ description: Use when writing or reviewing Dockerfiles or OCI container images â
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.1.1 -->
 # Dockerfile And Container Image Mode
 
 ## Purpose

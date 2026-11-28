@@ -6,7 +6,6 @@ description: Apply human-in-the-loop Socratic checks to proposals and consequent
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 1.1.0 -->
 # Socratic Mode
 
 ## Purpose

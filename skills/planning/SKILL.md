@@ -6,7 +6,6 @@ description: Use to break an ambiguous request, vague goal, or large change into
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.1 -->
 # Task Decomposition Mode
 
 ## Purpose

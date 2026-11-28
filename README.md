@@ -166,26 +166,22 @@ installed:
 - **Per-repo:** `<target>/.rillan-skills/manifest.json`
 - **Global:** `~/.rillan-skills/manifest.json`
 
-The manifest records, per installed pack, the `tool`, `pack`, installed `version`,
-and the list of `files` written (relative to the scope root). On (re)install the
-bundled pack version (`<!-- version: X.Y.Z -->`) is compared against the manifest
-(falling back to the installed router's marker), and each pack is reported as
-`installed` / `upgraded X.Y.Z->A.B.C` / `up-to-date` / `reinstalled` /
-`downgraded A.B.C->X.Y.Z`. A downgrade (installed version newer than bundled) is
-**skipped by default** — pass `--force` to overwrite it.
+The manifest records, per installed pack, the `tool`, `pack`, the rillan-skills
+release that installed it (`version`), and the list of `files` written (relative to
+the scope root), including the pack's `skill.lock.yaml` (see [Versioning](#versioning)).
 
 `install` never writes over content it did not install. If a pack's path
-(`<base>/<pack>/` or `<base>/<pack>.md`) already exists, is not recorded in the
-manifest, and its router has no `<!-- version: X.Y.Z -->` marker, the pack is
-skipped with a warning — even with `--force`. Move the existing skill aside to
+(`<base>/<pack>/`) already exists, is not recorded in the manifest, and holds neither
+a `skill.lock.yaml` nor (for installs from before v1.3) a version-marked router, the
+pack is skipped with a warning — even with `--force`. Move the existing skill aside to
 install the bundled one. Empty leftover directories are filled normally.
 
 `uninstall` removes only the files the manifest recorded — and only those that
 resolve inside the scope root — so it never deletes unrelated skills sharing a
 directory. For installs that predate the manifest (no recorded entry for a tool),
 `uninstall` falls back to removing the known pack paths (`<base>/<pack>/` or
-`<base>/<pack>.md`) whose router carries a version marker; same-named paths
-without one are left in place.
+`<base>/<pack>.md`) that hold a `skill.lock.yaml` or whose router carries a version
+marker; same-named paths without either are left in place.
 
 ### Other commands
 
@@ -492,15 +488,40 @@ Five layered CI/CD skills. Start with `cicd-core` (platform-agnostic) and add on
 
 ## Versioning
 
-Each pack is versioned by a `<!-- version: X.Y.Z -->` comment in its router `SKILL.md`. The installer keys idempotency on that version (the installed `SKILL.md`, for every tool):
+Skills carry the version of the **rillan-skills release** they ship in; the skill files
+themselves contain no version text. On install, the binary writes a `skill.lock.yaml`
+into each pack directory recording that release and a digest of every file it wrote:
 
-- **Same version** — skipped (use `--force` to overwrite).
-- **Different version** — overwrites the whole pack (router + mode files) with the bundled version.
-- **No prior version** — fresh install, unless a same-named skill not installed by `rillan-skills` is already there, in which case it is left untouched and skipped.
+```yaml
+apiVersion: skills.rillan.ai/v1alpha1
+kind: SkillLock
+metadata:
+  name: go
+spec:
+  version: 1.4.0            # the release that installed it ("dev" for a local build)
+  source:
+    repository: github.com/rillanai/rillan-skills
+    commit: 0123abc...      # the release's source commit
+  digests:
+    SKILL.md: sha256:...
+    audit.md: sha256:...
+    scripts/inventory.py: sha256:...
+```
 
-Check what's bundled with `rillan-skills list`.
+`install` and `update` compare content, not version numbers:
 
-This skill version is independent of the released **binary** version (see Releasing).
+- **Bundled content matches the lock** — the files are left alone; if the release
+  changed, only the lock is rewritten to record it (`content unchanged — recorded as
+  X`), so a new release doesn't reinstall packs it didn't change.
+- **Bundled content differs** — the pack is rewritten (`updated A -> B`) and gets a new lock.
+- **Installed files no longer match their lock** — you edited (or deleted) an installed
+  file. The pack is skipped with a warning naming the files; `--force` overwrites them.
+- **Installed by a newer release** — skipped (`--force` to downgrade). `dev` builds
+  never count as a downgrade.
+
+Check what's bundled with `rillan-skills list`, and `rillan-skills version` for the release.
+Installs from before v1.3 (a `<!-- version -->` comment in `SKILL.md`, no lock) are
+recognized and upgraded to a lock on the next `update`.
 
 ## Releasing
 

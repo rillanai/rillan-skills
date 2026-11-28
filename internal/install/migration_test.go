@@ -106,10 +106,10 @@ func TestRunAllToolsWritesSharedDirOnce(t *testing.T) {
 // without rewriting anything.
 func TestRunSharedDirAcrossRunsIsRecorded(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolCodex}, Packs: []string{"go"}}); err != nil {
+	if _, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolCodex}, Packs: []string{"go"}, Version: "3.0.0"}); err != nil {
 		t.Fatal(err)
 	}
-	n, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolCopilot}, Packs: []string{"go"}})
+	n, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolCopilot}, Packs: []string{"go"}, Version: "3.0.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
