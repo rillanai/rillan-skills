@@ -318,7 +318,7 @@ class InventoryRegressions(unittest.TestCase):
 
     def test_walk_errors_are_reported(self):
         mod = load_script("python", "inventory.py")
-        root = self.tmp / "w"
+        root = (self.tmp / "w").resolve()  # resolved, as the script resolves --root
         (root / "pkg").mkdir(parents=True)
         (root / "ok.py").write_text("def f(): pass\n", encoding="utf-8")
         real_walk = os.walk

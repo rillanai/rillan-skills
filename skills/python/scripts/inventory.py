@@ -377,7 +377,10 @@ def walk(root, excludes, out_dir):
 
     def onerror(exc):
         where = Path(exc.filename) if exc.filename else root
-        rp = rel(where, root) if where != root else "."
+        try:
+            rp = rel(where.resolve(), root) if where.resolve() != root else "."
+        except (OSError, ValueError):
+            rp = str(exc.filename)  # outside root as spelled (e.g. 8.3 names): keep raw
         skipped.append((rp, "unreadable", f"directory: {exc.strerror or exc}"))
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
