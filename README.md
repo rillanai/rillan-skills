@@ -150,8 +150,8 @@ Per-tool global destinations:
 |---|---|
 | Claude Code | `~/.claude/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
 | Codex | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| OpenCode | `~/.config/opencode/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| GitHub Copilot | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared with Codex) |
+| OpenCode | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
+| GitHub Copilot | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
 | Grok | **No standard skills directory** — skipped with a warning. Copy the desired packs from `skills/<pack>/` into your Grok prompt/config manually. |
 
 Grok is recognized (so `--tool grok` and `--tool all` report it) but has no
@@ -240,12 +240,13 @@ the always-loaded set, not the ~20 it would take to register every mode as its o
 |---|---|
 | Claude Code | `<repo>/.claude/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
 | Codex | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| OpenCode | `<repo>/.opencode/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| GitHub Copilot | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared with Codex) |
+| OpenCode | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
+| GitHub Copilot | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
 
-Every tool loads the same router + mode-file directory natively. Codex and Copilot both
-read `.agents/skills`, so when both are selected each pack is written there once and
-recorded for both; uninstalling one keeps the files while the other still uses them.
+Every tool loads the same router + mode-file directory natively. `.agents/skills` is the
+cross-tool standard that Codex, OpenCode and Copilot all read, so only Claude Code gets its
+own copy: with several of them selected, each pack is written to `.agents/skills` once and
+recorded for each tool, and uninstalling one keeps the files while another still uses them.
 
 Each skill's `name` in `SKILL.md` matches its directory name: VS Code (Copilot) silently
 drops a skill whose name and directory differ, so the installer refuses a mismatched pack.
@@ -255,7 +256,7 @@ drops a skill whose name and directory differ, so the installer refuses a mismat
 rillan-skills v1.2.x wrote Codex packs to `.codex/skills` and OpenCode packs as flattened
 agents in `.opencode/agents` (`~/.codex/skills` and `~/.config/opencode/agent` for
 `--global`). Run `rillan-skills update` (add `--global` for the user-level set) to move
-them: it writes each manifest-recorded pack to its new location, removes the old files the
+both into `.agents/skills`: it writes each manifest-recorded pack to its new location, removes the old files the
 manifest recorded, and prunes the old directories once they are empty. A move never
 overwrites a same-named skill that rillan-skills did not install; that pack stays at its
 old path until you move your own skill aside. `uninstall` still removes packs at the old
@@ -285,10 +286,10 @@ If a release-built `rillan-skills` is already present, offer to self-update it f
 **Do not assume the scope — ask.** This is the one decision the user should make:
 
 - **Global (user-level):** skills available in every project, written under each tool's
-  home config dir (`~/.claude/skills/`, `~/.agents/skills/`, `~/.config/opencode/skills/`).
+  home dir (`~/.claude/skills/` for Claude Code, `~/.agents/skills/` for the rest).
   Best as the user's personal default toolbox.
-- **Per-project:** skills written into the current repo (`.claude/`, `.agents/`,
-  `.opencode/`), versioned or git-ignored with the project. Best when a team should share
+- **Per-project:** skills written into the current repo (`.claude/skills/`,
+  `.agents/skills/`), versioned or git-ignored with the project. Best when a team should share
   a pinned set, or to avoid touching global config.
 
 Also confirm **which tools** to target (default `claude`; `--tool all` covers claude,

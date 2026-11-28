@@ -24,8 +24,8 @@ func TestEmbeddedPacksLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("embedded packs failed to load: %v", err)
 	}
-	// One write per pack per distinct directory (.claude, .agents, .opencode).
-	if want := 3 * len(rillanskills.Packs()); n != want {
+	// One write per pack per distinct directory (.claude and .agents).
+	if want := 2 * len(rillanskills.Packs()); n != want {
 		t.Errorf("want %d planned writes, got %d", want, n)
 	}
 }

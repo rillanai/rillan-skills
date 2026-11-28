@@ -26,7 +26,7 @@ func TestRunFreshInstallTargets(t *testing.T) {
 		global  string
 	}{
 		{ToolCodex, ".agents/skills/go", ".agents/skills/go"},
-		{ToolOpenCode, ".opencode/skills/go", ".config/opencode/skills/go"},
+		{ToolOpenCode, ".agents/skills/go", ".agents/skills/go"},
 		{ToolCopilot, ".agents/skills/go", ".agents/skills/go"},
 	}
 	for _, c := range cases {
@@ -69,9 +69,9 @@ func TestRunAllToolsWritesSharedDirOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// 2 packs x 3 distinct dirs (.claude, .agents, .opencode); grok skipped.
-	if n != 6 {
-		t.Errorf("want 6 pack directories written, got %d", n)
+	// 2 packs x 2 distinct dirs (.claude, .agents); grok skipped.
+	if n != 4 {
+		t.Errorf("want 4 pack directories written, got %d", n)
 	}
 	var writes, shares int
 	for _, l := range logs {
@@ -82,16 +82,23 @@ func TestRunAllToolsWritesSharedDirOnce(t *testing.T) {
 			shares++
 		}
 	}
-	if writes != 1 || shares != 2 {
-		t.Errorf("want .agents/skills/go written once and 2 shared notes, got writes=%d shares=%d: %v", writes, shares, logs)
+	// opencode and copilot share codex's directory for both packs.
+	if writes != 1 || shares != 4 {
+		t.Errorf("want .agents/skills/go written once and 4 shared notes, got writes=%d shares=%d: %v", writes, shares, logs)
 	}
 	man, _ := LoadManifest(dir)
-	codex, copilot := man.find("codex", "go"), man.find("copilot", "go")
-	if codex < 0 || copilot < 0 {
-		t.Fatalf("want manifest entries for codex and copilot, got %+v", man.Entries)
+	codex := man.find("codex", "go")
+	if codex < 0 {
+		t.Fatalf("want a manifest entry for codex, got %+v", man.Entries)
 	}
-	if strings.Join(man.Entries[codex].Files, ",") != strings.Join(man.Entries[copilot].Files, ",") {
-		t.Errorf("shared entries should record the same files: %v vs %v", man.Entries[codex].Files, man.Entries[copilot].Files)
+	for _, tool := range []string{"opencode", "copilot"} {
+		i := man.find(tool, "go")
+		if i < 0 {
+			t.Fatalf("want a manifest entry for %s, got %+v", tool, man.Entries)
+		}
+		if strings.Join(man.Entries[i].Files, ",") != strings.Join(man.Entries[codex].Files, ",") {
+			t.Errorf("%s should record codex's files: %v vs %v", tool, man.Entries[i].Files, man.Entries[codex].Files)
+		}
 	}
 }
 
@@ -158,14 +165,15 @@ func TestRunMovesLegacyInstalls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("global=%v: Run: %v", global, err)
 		}
-		if n != 2 {
-			t.Errorf("global=%v: want 2 packs moved, got %d", global, n)
+		// Codex and OpenCode both move into the one shared .agents directory.
+		if n != 1 {
+			t.Errorf("global=%v: want 1 pack directory written, got %d", global, n)
 		}
-		newOC, oldOC := ".opencode/skills/go", ".opencode/agents"
+		oldOC := ".opencode/agents"
 		if global {
-			newOC, oldOC = ".config/opencode/skills/go", ".config/opencode/agent"
+			oldOC = ".config/opencode/agent"
 		}
-		for _, rel := range []string{".agents/skills/go/SKILL.md", ".agents/skills/go/policy.md", newOC + "/SKILL.md"} {
+		for _, rel := range []string{".agents/skills/go/SKILL.md", ".agents/skills/go/policy.md"} {
 			if !exists(t, root, rel) {
 				t.Errorf("global=%v: missing new %s", global, rel)
 			}

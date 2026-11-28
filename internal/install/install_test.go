@@ -65,7 +65,7 @@ func TestRouterDest(t *testing.T) {
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/repo/.claude/skills/go/SKILL.md"),
 		ToolCodex:    filepath.FromSlash("/repo/.agents/skills/go/SKILL.md"),
-		ToolOpenCode: filepath.FromSlash("/repo/.opencode/skills/go/SKILL.md"),
+		ToolOpenCode: filepath.FromSlash("/repo/.agents/skills/go/SKILL.md"),
 		ToolCopilot:  filepath.FromSlash("/repo/.agents/skills/go/SKILL.md"),
 	}
 	for tool, want := range cases {
@@ -84,7 +84,7 @@ func TestSkillsDirProject(t *testing.T) {
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/repo/.claude/skills"),
 		ToolCodex:    filepath.FromSlash("/repo/.agents/skills"),
-		ToolOpenCode: filepath.FromSlash("/repo/.opencode/skills"),
+		ToolOpenCode: filepath.FromSlash("/repo/.agents/skills"),
 		ToolCopilot:  filepath.FromSlash("/repo/.agents/skills"),
 	}
 	for tool, want := range cases {
@@ -100,7 +100,7 @@ func TestSkillsDirGlobal(t *testing.T) {
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/home/u/.claude/skills"),
 		ToolCodex:    filepath.FromSlash("/home/u/.agents/skills"),
-		ToolOpenCode: filepath.FromSlash("/home/u/.config/opencode/skills"),
+		ToolOpenCode: filepath.FromSlash("/home/u/.agents/skills"),
 		ToolCopilot:  filepath.FromSlash("/home/u/.agents/skills"),
 	}
 	for tool, want := range cases {
@@ -138,16 +138,16 @@ func TestRunGlobalWritesUnderHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// 2 packs x 3 tools.
-	if n != 6 {
-		t.Errorf("want 6 packs written, got %d", n)
+	// 2 packs x 2 distinct dirs (.claude, and .agents shared by codex+opencode).
+	if n != 4 {
+		t.Errorf("want 4 pack directories written, got %d", n)
 	}
 	for _, rel := range []string{
 		".claude/skills/go/SKILL.md",
 		".claude/skills/go/policy.md",
 		".agents/skills/security/SKILL.md",
-		".config/opencode/skills/go/SKILL.md",
-		".config/opencode/skills/go/policy.md",
+		".agents/skills/go/SKILL.md",
+		".agents/skills/go/policy.md",
 	} {
 		if _, err := os.Stat(filepath.Join(home, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("missing %s: %v", rel, err)
@@ -245,15 +245,15 @@ func TestRunOpenCodeWritesNativeSkillDir(t *testing.T) {
 	if _, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolOpenCode}, Packs: []string{"go"}}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// OpenCode now loads the same SKILL.md + mode-file directory as the
-	// other tools: no flattened single-file agent.
-	for _, rel := range []string{".opencode/skills/go/SKILL.md", ".opencode/skills/go/dev.md", ".opencode/skills/go/policy.md"} {
+	// OpenCode loads the cross-tool .agents/skills directory natively: no
+	// flattened single-file agent, and nothing under .opencode.
+	for _, rel := range []string{".agents/skills/go/SKILL.md", ".agents/skills/go/dev.md", ".agents/skills/go/policy.md"} {
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("missing %s: %v", rel, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(".opencode/agents"))); !os.IsNotExist(err) {
-		t.Errorf("OpenCode should no longer write .opencode/agents: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, ".opencode")); !os.IsNotExist(err) {
+		t.Errorf("OpenCode should no longer write under .opencode: %v", err)
 	}
 }
 

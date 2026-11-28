@@ -6,8 +6,8 @@
 //
 // Each pack is a directory holding a router SKILL.md plus zero or more
 // `<mode>.md` files, and every supported tool loads that directory verbatim.
-// Tools that read the same directory (Codex and Copilot share `.agents/skills`)
-// get it written once per run, with one manifest entry per tool.
+// Every tool other than Claude reads the cross-tool `.agents/skills` directory,
+// so it is written once per run, with one manifest entry per tool.
 package install
 
 import (
@@ -86,12 +86,9 @@ func SkillsDir(t Tool, target, home string, global bool) (string, bool) {
 		switch t {
 		case ToolClaude:
 			return filepath.Join(home, ".claude", "skills"), true
-		case ToolCodex, ToolCopilot:
-			// Both read the cross-tool user skills directory.
+		case ToolCodex, ToolOpenCode, ToolCopilot:
+			// All read the cross-tool user skills directory.
 			return filepath.Join(home, ".agents", "skills"), true
-		case ToolOpenCode:
-			// OpenCode loads user-level skills from the XDG config dir.
-			return filepath.Join(home, ".config", "opencode", "skills"), true
 		default:
 			return "", false
 		}
@@ -99,10 +96,8 @@ func SkillsDir(t Tool, target, home string, global bool) (string, bool) {
 	switch t {
 	case ToolClaude:
 		return filepath.Join(target, ".claude", "skills"), true
-	case ToolCodex, ToolCopilot:
+	case ToolCodex, ToolOpenCode, ToolCopilot:
 		return filepath.Join(target, ".agents", "skills"), true
-	case ToolOpenCode:
-		return filepath.Join(target, ".opencode", "skills"), true
 	default:
 		return "", false
 	}
@@ -285,6 +280,9 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 
 	if by, ok := r.current[dest]; ok {
 		log("[=] %s/%s: shares %s with %s — already current", t, p.Name, dest, by)
+		if r.opts.DryRun && moving {
+			log("[dry-run] %s/%s would remove old install %s", t, p.Name, strings.Join(prev.Files, ", "))
+		}
 		if !r.opts.DryRun {
 			if moving {
 				r.removeMoved(t, p.Name, prev.Files, relDest)

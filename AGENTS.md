@@ -31,7 +31,7 @@ For a one-off dry-run install against a sample target:
 
 The installer also supports a user-level **global** mode (`--global`) that writes into
 each tool's home config directory instead of a repo (`~/.claude/skills/`,
-`~/.agents/skills/` for Codex and Copilot, `~/.config/opencode/skills/`; Grok is
+`~/.agents/skills/` for Codex, OpenCode and Copilot; Grok is
 recognized but skipped with a manual-copy hint). `--global` installs all bundled packs and composes with `--tool` /
 `--tool all`. Every install (per-repo or global) records what it wrote to an install
 manifest (`<target>/.rillan-skills/manifest.json`, or `~/.rillan-skills/manifest.json`
