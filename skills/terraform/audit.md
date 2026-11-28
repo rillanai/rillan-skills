@@ -1,7 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.4.0 -->
 # Terraform Audit Deep Dive
 
 Use this contract only for an explicitly requested deep, phased audit of Terraform

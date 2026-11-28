@@ -172,7 +172,7 @@ the scope root), including the pack's `skill.lock.yaml` (see [Versioning](#versi
 
 `install` never writes over content it did not install. If a pack's path
 (`<base>/<pack>/`) already exists, is not recorded in the manifest, and holds neither
-a `skill.lock.yaml` nor (for installs from before v1.4) a version-marked router, the
+a `skill.lock.yaml` nor (for installs from before v1.3) a version-marked router, the
 pack is skipped with a warning — even with `--force`. Move the existing skill aside to
 install the bundled one. Empty leftover directories are filled normally.
 
@@ -520,7 +520,7 @@ spec:
   never count as a downgrade.
 
 Check what's bundled with `rillan-skills list`, and `rillan-skills version` for the release.
-Installs from before v1.4 (a `<!-- version -->` comment in `SKILL.md`, no lock) are
+Installs from before v1.3 (a `<!-- version -->` comment in `SKILL.md`, no lock) are
 recognized and upgraded to a lock on the next `update`.
 
 ## Releasing

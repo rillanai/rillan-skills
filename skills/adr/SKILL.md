@@ -6,7 +6,6 @@ description: Use to author, review, or supersede Architecture Decision Records (
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.1 -->
 # ADR Mode
 
 ## Purpose

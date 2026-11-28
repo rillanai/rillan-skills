@@ -1,7 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
 # Terraform Testing
 
 Use this mode to design, write, or review tests for Terraform or OpenTofu configuration. Discover the repository's CLI, minimum version, module roots, provider constraints, test directories, fixtures, CI commands, and credential model before choosing a test feature or running a test.
