@@ -18,6 +18,7 @@ Run `render_validate.py --help` for options, output and exit codes.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -28,9 +29,10 @@ from pathlib import Path
 
 KUSTOMIZATION_FILES = ("kustomization.yaml", "kustomization.yml", "Kustomization")
 
-# Directory names never searched: VCS metadata, dependency trees and the
-# default chart cache of kustomize's helmCharts generator.
-SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "vendor", "charts", ".terraform", "__pycache__", ".venv", "venv"}
+# Directory names never searched, besides hidden (".") and Go-ignored ("_")
+# names: vendored and build trees, Go testdata, and the default chart cache of
+# kustomize's helmCharts generator.
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata", "venv", "charts"}
 
 # Removed and deprecated apiVersions, as data only. Each row is
 # (apiVersion, kind, removed in Kubernetes version, replacement). Source: the
@@ -196,24 +198,44 @@ def _rel(root, path):
     return rel.as_posix() or "."
 
 
-def discover(root, exclude=(), skipped=None):
+def skip_reason(name, rel, exclude):
+    """Why a directory (base name, posix path relative to root) is not searched, or None."""
+    if name.startswith("."):
+        return "hidden directory"
+    if name.startswith("-"):
+        return "name starts with '-'"
+    if name.startswith("_"):
+        return "name starts with '_'"
+    if name in SKIP_DIRS:
+        return "default skip"
+    for pattern in exclude:
+        if fnmatch.fnmatchcase(rel, pattern):
+            return f"--exclude {pattern}"
+    return None
+
+
+def discover(root, exclude=(), skipped=None, skip_paths=()):
     """Every kustomization directory under root, classified, sorted by path.
 
-    Directories whose name starts with "-" are never descended into, so a
-    hostile name can never reach a tool as a flag; their paths relative to
-    root are appended to `skipped` when a list is given."""
+    `exclude` holds fnmatch globs matched against posix paths relative to root
+    (`*` also matches `/`). `skip_paths` are absolute directories to skip (the
+    --out directory). Skipped directories are not descended into, so a name
+    starting with "-" can never reach a tool as a flag; each is appended to
+    `skipped` as (relative path, reason) when a list is given."""
     root = Path(root).resolve()
-    excluded = {Path(e).resolve() for e in exclude}
+    skip_abs = {Path(e).resolve() for e in skip_paths}
     targets = []
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
         keep = []
-        for d in dirnames:
-            if d in SKIP_DIRS or d.startswith(".") or (here / d).resolve() in excluded:
-                continue
-            if d.startswith("-"):
+        for d in sorted(dirnames):
+            rel = _rel(root, here / d)
+            reason = skip_reason(d, rel, exclude)
+            if reason is None and (here / d).resolve() in skip_abs:
+                reason = "--out directory"
+            if reason:
                 if skipped is not None:
-                    skipped.append(_rel(root, here / d))
+                    skipped.append((rel, reason))
                 continue
             keep.append(d)
         dirnames[:] = sorted(keep)
@@ -463,8 +485,8 @@ def report_text(targets, skipped, renderer, validator, args, listing):
             for d in t.deprecated:
                 lines.append(f"[{d['status']}] {t.path}: {d['apiVersion']} {d['kind']}/{d['name']} "
                              f"removed in {d['removed_in']}, use {d['replacement']}")
-    for s in skipped:
-        lines.append(f"[skipped-dash] {s}: name starts with '-'; not searched or rendered")
+    for path, reason in skipped:
+        lines.append(f"[skipped] {path}: {reason}; not searched")
     if any(t.kind_basis == "INFERENCE" for t in targets):
         lines.append("INFERENCE: base/overlay kind for targets marked INFERENCE comes from flow-style lists or remote references.")
     if not listing:
@@ -498,8 +520,10 @@ def build_parser():
             "1 a render or validation failure or a removed API; 2 usage error; 3 neither kustomize nor kubectl on PATH. "
             "Tools: kustomize (or kubectl kustomize) is required; kubeconform is optional and validation is reported "
             "as skipped without it. kubeconform downloads schemas unless --schema-location points at a local copy; "
-            "--skip-validation avoids it entirely. Directories whose name starts with '-' are not searched and are "
-            "reported as skipped-dash; every path handed to a tool is absolute."
+            "--skip-validation avoids it entirely. "
+            "Not searched (each listed as [skipped] in the summary): hidden directories and names starting with "
+            "'.', '_' or '-', node_modules, vendor, target, dist, build, __pycache__, testdata, venv, charts, the "
+            "--out directory, and --exclude matches. Every path handed to a tool is absolute."
         ),
     )
     p.add_argument("--root", default=".", help="checkout to search (default: .)")
@@ -518,7 +542,9 @@ def build_parser():
                    help="do not run kubeconform even if installed (offline route: no schema downloads)")
     p.add_argument("--allow-remote", action="store_true",
                    help="render targets that reference remote resources (kustomize will fetch them over the network)")
-    p.add_argument("--exclude", action="append", metavar="DIR", default=[], help="directory to skip while searching (repeatable)")
+    p.add_argument("--exclude", action="append", metavar="GLOB", default=[],
+                   help="skip directories whose path relative to --root matches this fnmatch glob (repeatable; "
+                        "'*' also matches '/', so 'overlays/*' or '*/legacy'; a plain relative path works too)")
     p.add_argument("--timeout", type=int, default=120, help="seconds allowed per render or validation (default 120)")
     return p
 
@@ -531,11 +557,8 @@ def main(argv=None):
         parser.error(f"--root {args.root!r} is not a directory")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    exclude = list(args.exclude)
-    if args.out:
-        exclude.append(args.out)
     skipped = []
-    targets = discover(root, exclude, skipped)
+    targets = discover(root, args.exclude, skipped, [args.out] if args.out else ())
     skipped.sort()
 
     renderer = validator = None
@@ -554,7 +577,7 @@ def main(argv=None):
             "kubernetes_version": args.kubernetes_version,
             "mode": "list" if args.list else "render",
             "targets": [t.to_dict() for t in targets],
-            "skipped_paths": [{"path": s, "reason": "name starts with '-'"} for s in skipped],
+            "skipped_paths": [{"path": path, "reason": reason} for path, reason in skipped],
             "exit_code": code,
             "notes": [
                 "kind_basis INFERENCE: classification from flow-style lists or remote references",
@@ -565,8 +588,8 @@ def main(argv=None):
         print(json.dumps(doc, indent=2, sort_keys=True))
     elif not targets:
         print(f"no kustomization files found under {args.root}")
-        for s in skipped:
-            print(f"[skipped-dash] {s}: name starts with '-'; not searched or rendered")
+        for path, reason in skipped:
+            print(f"[skipped] {path}: {reason}; not searched")
     else:
         print(report_text(targets, skipped, renderer, validator, args, args.list))
     return code

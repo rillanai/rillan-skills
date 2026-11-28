@@ -79,6 +79,28 @@ class Discovery(unittest.TestCase):
         self.assertEqual(sorted(targets), ["a", "b"])
         self.assertEqual(targets["b"].kind, "overlay")
 
+    def test_default_skips_and_exclude_globs(self):
+        dirs = ("apps/web", "apps/legacy", "envs/legacy", "envs/prod", "testdata/x", "_old", "build/k", "keep/build-tools")
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in dirs:
+                (Path(tmp) / d).mkdir(parents=True)
+                (Path(tmp) / d / "kustomization.yaml").write_text("resources: []\n")
+            skipped = []
+            targets = rv.discover(tmp, exclude=["*/legacy", "envs/prod"], skipped=skipped)
+            res, doc = run_json("--root", tmp, "--list", "--exclude", "apps/*")
+        self.assertEqual([t.path for t in targets], ["apps/web", "keep/build-tools"])
+        self.assertEqual(sorted(skipped), [
+            ("_old", "name starts with '_'"),
+            ("apps/legacy", "--exclude */legacy"),
+            ("build", "default skip"),
+            ("envs/legacy", "--exclude */legacy"),
+            ("envs/prod", "--exclude envs/prod"),
+            ("testdata", "default skip"),
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([t["path"] for t in doc["targets"]], ["envs/legacy", "envs/prod", "keep/build-tools"])
+        self.assertIn({"path": "apps/web", "reason": "--exclude apps/*"}, doc["skipped_paths"])
+
 
 class DashPaths(unittest.TestCase):
     """A directory named like a flag must never reach a tool's argv."""
@@ -108,7 +130,7 @@ class DashPaths(unittest.TestCase):
         finally:
             rv.render, rv.find_renderer = saved
         self.assertEqual([t.path for t in targets], ["ok"])
-        self.assertEqual(skipped, ["-evil"])
+        self.assertEqual(skipped, [("-evil", "name starts with '-'")])
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 1)
         for arg in calls[0][2:]:
