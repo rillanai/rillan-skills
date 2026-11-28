@@ -229,7 +229,8 @@ class InventoryEdgeCases(unittest.TestCase):
             manifest = '[package]\nname = "w"\nversion = "0.1.0"\nedition = "2021"\n'
             write(tmp, "Cargo.toml", manifest)
             write(tmp, "src/lib.rs", src)
-            for copy in (".claude/worktrees/agent-x", "vendor/dep", "target/debug/build/x", "gen/dup"):
+            for copy in (".claude/worktrees/agent-x", "vendor/dep", "target/debug/build/x", "gen/dup",
+                         "testdata/case", "_old/copy"):
                 write(tmp, f"{copy}/Cargo.toml", manifest.replace('"w"', '"copy"'))
                 write(tmp, f"{copy}/src/lib.rs", src)
             out = Path(tmp) / "out"
@@ -239,6 +240,7 @@ class InventoryEdgeCases(unittest.TestCase):
             self.assertEqual([r[3] for r in read_csv(out / "item_index.csv")[1:]], ["one"])
             self.assertEqual(len(read_csv(out / "tallies.csv")), 2)
             for line in ("- .claude/ (hidden)", "- gen/dup/ (--exclude)", "- target/ (default skip)",
+                         "- testdata/ (default skip)", "- _old/ (default skip)",
                          "- vendor/ (default skip)"):
                 self.assertIn(line, res.stdout)
 

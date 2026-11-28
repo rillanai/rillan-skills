@@ -59,7 +59,7 @@ CLIPPY_LINTS = {
     "clippy::undocumented_unsafe_blocks",
     "clippy::missing_safety_doc",
 }
-SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
 TEST_ATTRS = {"test", "rstest", "test_case", "quickcheck"}
 LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib"}
 DOCTEST_INFO = {"", "rust", "ignore", "no_run", "should_panic", "compile_fail", "test_harness"}
@@ -1010,7 +1010,7 @@ def skip_reason(name, rel, excludes, is_dir):
         return "name starts with '-'"
     if is_dir and name.startswith("."):
         return "hidden"
-    if is_dir and name in SKIP_DIRS:
+    if is_dir and (name in SKIP_DIRS or name.startswith("_")):
         return "default skip"
     if excluded(rel, excludes):
         return "--exclude"
@@ -1196,8 +1196,8 @@ def main(argv=None):
     ap.add_argument("--chunk", type=int, default=500, help="max data rows per CSV part (default: 500, per audit.md)")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                     help="glob matched against paths relative to --root to skip (repeatable), e.g. 'gen/*' or "
-                         "'crates/legacy'; hidden dirs, node_modules, vendor, target, dist, build and __pycache__ "
-                         "are always skipped")
+                         "'crates/legacy'; hidden dirs, dirs starting with '_', node_modules, vendor, target, "
+                         "dist, build, __pycache__ and testdata are always skipped")
     ap.add_argument("--no-cargo", action="store_true", help="do not run cargo even if present; read Cargo.toml files instead")
     ap.add_argument("--clippy", action="store_true",
                     help=f"also run `{CLIPPY_CMD}` (offline, --locked, into a temp target dir) and add its findings")
