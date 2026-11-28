@@ -196,16 +196,27 @@ def _rel(root, path):
     return rel.as_posix() or "."
 
 
-def discover(root, exclude=()):
-    """Every kustomization directory under root, classified, sorted by path."""
-    root = Path(root)
+def discover(root, exclude=(), skipped=None):
+    """Every kustomization directory under root, classified, sorted by path.
+
+    Directories whose name starts with "-" are never descended into, so a
+    hostile name can never reach a tool as a flag; their paths relative to
+    root are appended to `skipped` when a list is given."""
+    root = Path(root).resolve()
     excluded = {Path(e).resolve() for e in exclude}
     targets = []
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") and (here / d).resolve() not in excluded
-        )
+        keep = []
+        for d in dirnames:
+            if d in SKIP_DIRS or d.startswith(".") or (here / d).resolve() in excluded:
+                continue
+            if d.startswith("-"):
+                if skipped is not None:
+                    skipped.append(_rel(root, here / d))
+                continue
+            keep.append(d)
+        dirnames[:] = sorted(keep)
         name = next((n for n in KUSTOMIZATION_FILES if n in filenames), None)
         if name:
             targets.append(Target(_rel(root, here), name))
@@ -392,8 +403,9 @@ def run_all(root, targets, args):
     name, cmd = find_renderer(args.renderer)
     if not cmd:
         return None
-    kubeconform = shutil.which("kubeconform")
-    out_dir = Path(args.out) if args.out else None
+    kubeconform = None if args.skip_validation else shutil.which("kubeconform")
+    root = Path(root).resolve()
+    out_dir = Path(args.out).resolve() if args.out else None
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
     for t in targets:
@@ -401,7 +413,8 @@ def run_all(root, targets, args):
             t.render = {"status": "skipped-remote", "error": "references remote resources; pass --allow-remote to fetch them"}
             t.validation = {"status": "n/a", "tool": None, "detail": "not rendered"}
             continue
-        ok, stream, err = render(cmd, root / t.path, args.timeout)
+        # Absolute resolved path: never starts with "-", so never read as a flag.
+        ok, stream, err = render(cmd, (root / t.path).resolve(), args.timeout)
         if not ok:
             t.render = {"status": "fail", "error": err}
             t.validation = {"status": "n/a", "tool": None, "detail": "not rendered"}
@@ -414,7 +427,8 @@ def run_all(root, targets, args):
         if kubeconform:
             t.validation = validate(kubeconform, stream, args)
         else:
-            t.validation = {"status": "skipped", "tool": None, "detail": "kubeconform not on PATH"}
+            reason = "--skip-validation" if args.skip_validation else "kubeconform not on PATH"
+            t.validation = {"status": "skipped", "tool": None, "detail": reason}
     return name, ("kubeconform" if kubeconform else None)
 
 
@@ -423,7 +437,7 @@ def _table(rows):
     return "\n".join("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
 
-def report_text(targets, renderer, validator, args, listing):
+def report_text(targets, skipped, renderer, validator, args, listing):
     lines = []
     if listing:
         rows = [("TARGET", "KIND", "BASIS", "REFERENCES")]
@@ -437,7 +451,8 @@ def report_text(targets, renderer, validator, args, listing):
                          t.validation["status"], len(t.deprecated)))
         lines.append(_table(rows))
         lines.append("")
-        lines.append(f"renderer: {renderer}; validator: {validator or 'none (kubeconform not on PATH, schema validation skipped)'}")
+        none = "none (--skip-validation)" if args.skip_validation else "none (kubeconform not on PATH, schema validation skipped)"
+        lines.append(f"renderer: {renderer}; validator: {validator or none}")
         for t in targets:
             if t.render["status"] not in ("ok",):
                 lines.append(f"[{t.render['status']}] {t.path}: {t.render['error'].splitlines()[0] if t.render['error'] else ''}")
@@ -448,6 +463,8 @@ def report_text(targets, renderer, validator, args, listing):
             for d in t.deprecated:
                 lines.append(f"[{d['status']}] {t.path}: {d['apiVersion']} {d['kind']}/{d['name']} "
                              f"removed in {d['removed_in']}, use {d['replacement']}")
+    for s in skipped:
+        lines.append(f"[skipped-dash] {s}: name starts with '-'; not searched or rendered")
     if any(t.kind_basis == "INFERENCE" for t in targets):
         lines.append("INFERENCE: base/overlay kind for targets marked INFERENCE comes from flow-style lists or remote references.")
     if not listing:
@@ -480,7 +497,9 @@ def build_parser():
             "Exit codes: 0 all targets rendered, validated (or validation skipped) and use no removed API; "
             "1 a render or validation failure or a removed API; 2 usage error; 3 neither kustomize nor kubectl on PATH. "
             "Tools: kustomize (or kubectl kustomize) is required; kubeconform is optional and validation is reported "
-            "as skipped without it. kubeconform downloads schemas unless --schema-location points at a local copy."
+            "as skipped without it. kubeconform downloads schemas unless --schema-location points at a local copy; "
+            "--skip-validation avoids it entirely. Directories whose name starts with '-' are not searched and are "
+            "reported as skipped-dash; every path handed to a tool is absolute."
         ),
     )
     p.add_argument("--root", default=".", help="checkout to search (default: .)")
@@ -495,6 +514,8 @@ def build_parser():
     p.add_argument("--schema-location", action="append", metavar="LOC",
                    help="passed to kubeconform -schema-location (repeatable), e.g. default or a local path template")
     p.add_argument("--ignore-missing-schemas", action="store_true", help="pass -ignore-missing-schemas to kubeconform (e.g. for CRDs)")
+    p.add_argument("--skip-validation", action="store_true",
+                   help="do not run kubeconform even if installed (offline route: no schema downloads)")
     p.add_argument("--allow-remote", action="store_true",
                    help="render targets that reference remote resources (kustomize will fetch them over the network)")
     p.add_argument("--exclude", action="append", metavar="DIR", default=[], help="directory to skip while searching (repeatable)")
@@ -513,7 +534,9 @@ def main(argv=None):
     exclude = list(args.exclude)
     if args.out:
         exclude.append(args.out)
-    targets = discover(root, exclude)
+    skipped = []
+    targets = discover(root, exclude, skipped)
+    skipped.sort()
 
     renderer = validator = None
     if not args.list and targets:
@@ -531,6 +554,7 @@ def main(argv=None):
             "kubernetes_version": args.kubernetes_version,
             "mode": "list" if args.list else "render",
             "targets": [t.to_dict() for t in targets],
+            "skipped_paths": [{"path": s, "reason": "name starts with '-'"} for s in skipped],
             "exit_code": code,
             "notes": [
                 "kind_basis INFERENCE: classification from flow-style lists or remote references",
@@ -541,8 +565,10 @@ def main(argv=None):
         print(json.dumps(doc, indent=2, sort_keys=True))
     elif not targets:
         print(f"no kustomization files found under {args.root}")
+        for s in skipped:
+            print(f"[skipped-dash] {s}: name starts with '-'; not searched or rendered")
     else:
-        print(report_text(targets, renderer, validator, args, args.list))
+        print(report_text(targets, skipped, renderer, validator, args, args.list))
     return code
 
 

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for skills/kubernetes/scripts/render_validate.py."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -76,6 +78,51 @@ class Discovery(unittest.TestCase):
             targets = {t.path: t for t in rv.discover(tmp)}
         self.assertEqual(sorted(targets), ["a", "b"])
         self.assertEqual(targets["b"].kind, "overlay")
+
+
+class DashPaths(unittest.TestCase):
+    """A directory named like a flag must never reach a tool's argv."""
+
+    def make_tree(self, tmp):
+        for d in ("ok", "-evil", "-evil/nested"):
+            (Path(tmp) / d).mkdir(parents=True)
+            (Path(tmp) / d / "kustomization.yaml").write_text("resources: []\n")
+
+    def test_dash_dir_skipped_and_never_rendered(self):
+        calls = []
+
+        def fake_render(cmd, directory, timeout):
+            calls.append(cmd + [str(directory)])
+            return True, "", ""
+
+        saved = rv.render, rv.find_renderer
+        rv.render = fake_render
+        rv.find_renderer = lambda choice: ("fake", ["fake-kustomize", "build"])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.make_tree(tmp)
+                skipped = []
+                targets = rv.discover(tmp, skipped=skipped)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = rv.main(["--root", tmp, "--skip-validation", "--json"])
+        finally:
+            rv.render, rv.find_renderer = saved
+        self.assertEqual([t.path for t in targets], ["ok"])
+        self.assertEqual(skipped, ["-evil"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        for arg in calls[0][2:]:
+            self.assertTrue(Path(arg).is_absolute(), arg)
+            self.assertFalse(arg.startswith("-"), arg)
+        self.assertFalse(any("-evil" in a for c in calls for a in c))
+
+    def test_dash_dir_reported_in_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_tree(tmp)
+            res, doc = run_json("--root", tmp, "--list")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([t["path"] for t in doc["targets"]], ["ok"])
+        self.assertEqual(doc["skipped_paths"], [{"path": "-evil", "reason": "name starts with '-'"}])
 
 
 class Parsing(unittest.TestCase):
