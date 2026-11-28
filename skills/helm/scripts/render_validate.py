@@ -31,6 +31,8 @@ import tempfile
 from pathlib import Path
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_NO_TOOL = 0, 1, 2, 3
+# Helm's release-name rule (DNS-1123 label, at most 53 characters).
+RELEASE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 SKIP_DIRS = {".git", "node_modules"}
 YAML_SUFFIXES = (".yaml", ".yml")
 
@@ -40,9 +42,14 @@ output:
   profile: CHART PROFILE LINT RENDER RESOURCES VALIDATE. Status values are
   ok, fail, skipped. Failure details (command and helm/kubeconform output)
   follow the table. --json prints the same data as a JSON document instead:
-  {"helm": ..., "kubeconform": ..., "charts": [{"chart", "path", "schema",
-  "dependencies", "notes", "profiles": [{"profile", "values", "lint",
-  "render", "resources", "kinds", "validate", "out", "errors"}]}]}.
+  {"helm": ..., "kubeconform": ..., "skipped": [{"path", "reason"}],
+  "charts": [{"chart", "path", "schema", "dependencies", "notes",
+  "profiles": [{"profile", "values", "lint", "render", "resources", "kinds",
+  "validate", "out", "errors"}]}]}.
+
+  Directories whose name starts with "-" are never scanned (such a path
+  could be parsed as a flag); any that hold a chart are listed as skipped.
+  Every path handed to helm is absolute.
 
 network:
   The script itself never uses the network. --dependency-build runs
@@ -64,17 +71,25 @@ exit codes:
 # Discovery (no external tools needed)
 # --------------------------------------------------------------------------
 
-def find_charts(root, include_subcharts=False):
+def find_charts(root, include_subcharts=False, skipped=None):
     """Return sorted chart directories under root.
 
     Skips .git and node_modules. Vendored charts/*.tgz archives are files and
     are never charts. Unpacked subcharts under a chart's charts/ directory are
-    included only when include_subcharts is true.
+    included only when include_subcharts is true. Directories whose name starts
+    with "-" are never descended into (such a path could be read as a flag);
+    when one holds a Chart.yaml anywhere below it, its path relative to root is
+    appended to `skipped`.
     """
     root = Path(root)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for d in [d for d in dirnames if d.startswith("-")]:
+            dirnames.remove(d)
+            unsafe = Path(dirpath) / d
+            if skipped is not None and any(unsafe.rglob("Chart.yaml")):
+                skipped.append(unsafe.relative_to(root).as_posix())
         if "Chart.yaml" in filenames:
             found.append(Path(dirpath))
             if not include_subcharts and "charts" in dirnames:
@@ -229,12 +244,13 @@ def process_chart(chart, root, helm, kubeconform, args, workdir):
     if schema:
         result["notes"].append("values.schema.json present: helm lint and helm template enforce it")
 
-    target = Path(chart)
+    # Absolute paths for every chart argument: none can then start with "-".
+    target = Path(chart).resolve()
     missing = missing_dependencies(chart)
     dep_error = None
     if missing:
         if args.dependency_build:
-            copy = Path(workdir) / re.sub(r"[^A-Za-z0-9_.-]", "_", label)
+            copy = Path(workdir).resolve() / re.sub(r"[^A-Za-z0-9_.-]", "_", label)
             shutil.copytree(chart, copy, ignore=shutil.ignore_patterns(".git"))
             cmd = [helm, "dependency", "build", str(copy)]
             rc, out, err = run(cmd)
@@ -326,6 +342,8 @@ def print_table(report, out):
     out.write("\n")
     out.write(f"helm: {report['helm']}\n")
     out.write(f"kubeconform: {report['kubeconform'] or 'not run (validation skipped)'}\n")
+    for s in report["skipped"]:
+        out.write(f"skipped: {s['path']}: {s['reason']}\n")
     for c in report["charts"]:
         for n in c["notes"]:
             out.write(f"note: {c['chart']}: {n}\n")
@@ -347,7 +365,9 @@ def build_parser():
                    help="also treat unpacked subcharts under <chart>/charts/ as charts")
     p.add_argument("--values", action="append", metavar="FILE",
                    help="extra values file applied as its own profile to every chart (repeatable)")
-    p.add_argument("--release", default="release", help="release name for helm template (default: release)")
+    p.add_argument("--release", default="release",
+                   help="release name for helm template; must match Helm's rule "
+                        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$, at most 53 chars (default: release)")
     p.add_argument("--strict", action="store_true", help="pass --strict to helm lint (warnings fail)")
     p.add_argument("--dependency-build", action="store_true",
                    help="when declared dependencies are missing from charts/, run `helm dependency "
@@ -371,11 +391,17 @@ def main(argv=None):
     root = Path(args.root)
     if not root.is_dir():
         parser.error(f"--root {args.root!r} is not a directory")
+    if len(args.release) > 53 or not RELEASE_NAME.match(args.release):
+        parser.error(f"--release {args.release!r} is not a valid Helm release name "
+                     "(lowercase alphanumerics and '-', at most 53 characters)")
     for v in args.values or ():
         if not Path(v).is_file():
             parser.error(f"--values {v!r} is not a file")
 
-    charts = find_charts(root, args.include_subcharts)
+    skipped = []
+    charts = find_charts(root, args.include_subcharts, skipped)
+    for s in skipped:
+        print(f"skipped: {s}: directory name starts with '-'", file=sys.stderr)
     if not charts:
         print(f"no charts (Chart.yaml) found under {root}", file=sys.stderr)
         return EXIT_USAGE
@@ -389,6 +415,7 @@ def main(argv=None):
     report = {
         "helm": tool_version([helm, "version", "--short"]),
         "kubeconform": tool_version([kubeconform, "-v"]) if kubeconform else None,
+        "skipped": [{"path": s, "reason": "directory name starts with '-'"} for s in skipped],
         "charts": [],
     }
     with tempfile.TemporaryDirectory(prefix="render-validate-") as work:

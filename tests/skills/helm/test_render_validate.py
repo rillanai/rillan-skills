@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,57 @@ class Discovery(unittest.TestCase):
         self.assertEqual(run_script("helm", SCRIPT, "--root", self.tmp / "missing").returncode, 2)
         self.assertEqual(run_script("helm", SCRIPT, "--bogus").returncode, 2)
         self.assertEqual(run_script("helm", SCRIPT, "--root", self.tmp).returncode, 2)  # no charts
+        write(self.tmp / "c/Chart.yaml", "apiVersion: v2\nname: c\nversion: 0.1.0\n")
+        for bad in ("-x", "Upper", "trailing-", "a" * 54, "has_underscore"):
+            with self.subTest(release=bad):
+                res = run_script("helm", SCRIPT, "--root", self.tmp, "--release=" + bad)
+                self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIsNotNone(rv.RELEASE_NAME.match("my-release-1"))
+
+    def test_dash_prefixed_dirs_skipped(self):
+        write(self.tmp / "ok/Chart.yaml", "name: ok\n")
+        write(self.tmp / "-evil/Chart.yaml", "name: evil\n")
+        write(self.tmp / "nested/--also/deep/Chart.yaml", "name: deep\n")
+        write(self.tmp / "-empty/readme.txt")
+        skipped = []
+        charts = rv.find_charts(self.tmp, include_subcharts=True, skipped=skipped)
+        self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["ok"])
+        self.assertEqual(sorted(skipped), ["-evil", "nested/--also"])
+
+    @unittest.skipIf(os.name == "nt", "stub helm is a POSIX shebang script")
+    def test_dash_chart_never_reaches_helm(self):
+        """With a stub helm that logs its argv: the "-evil" chart is reported
+        as skipped, never passed to helm, and every chart argument is absolute."""
+        bin_dir, log = self.tmp / "bin", self.tmp / "helm-argv.log"
+        write(bin_dir / "helm", (
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1] == 'template':\n"
+            "    print('---\\napiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: x')\n"
+            "elif sys.argv[1] == 'version':\n"
+            "    print('v0.0.0-stub')\n"
+        ))
+        (bin_dir / "helm").chmod(0o755)
+        root = self.tmp / "repo"
+        write(root / "ok/Chart.yaml", "apiVersion: v2\nname: ok\nversion: 0.1.0\n")
+        write(root / "-evil/Chart.yaml", "apiVersion: v2\nname: evil\nversion: 0.1.0\n")
+        env_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + env_path
+        try:
+            res = run_script("helm", SCRIPT, "--root", root, "--json", "--no-validate", cwd=root)
+        finally:
+            os.environ["PATH"] = env_path
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        report = json.loads(res.stdout)
+        self.assertEqual([c["chart"] for c in report["charts"]], ["ok"])
+        self.assertEqual([s["path"] for s in report["skipped"]], ["-evil"])
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        chart_args = [c[1] for c in calls if c[0] == "lint"] + [c[2] for c in calls if c[0] == "template"]
+        self.assertTrue(chart_args)
+        for arg in chart_args:
+            self.assertTrue(Path(arg).is_absolute(), arg)
+        self.assertFalse(any("evil" in a for c in calls for a in c), calls)
 
     def test_helm_missing(self):
         write(self.tmp / "c/Chart.yaml", "apiVersion: v2\nname: c\nversion: 0.1.0\n")
