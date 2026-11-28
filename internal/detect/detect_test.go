@@ -150,3 +150,30 @@ func TestDetectOperator(t *testing.T) {
 		t.Errorf("operator should not trigger without controller-runtime, got %v", r2.Packs)
 	}
 }
+
+// Test fixtures and agent worktrees must not change what a repository is
+// detected as: rillan-skills' own tests/skills/*/fixtures hold go.mod,
+// Cargo.toml, Chart.yaml and *.tf files, and .claude/worktrees holds copies.
+func TestDetectIgnoresFixturesAndAgentState(t *testing.T) {
+	r, err := Run(writeTree(t, map[string]string{
+		"go.mod": "module example.com/x\n",
+		"tests/skills/rust/fixtures/ws/Cargo.toml":   "[package]\nname = \"x\"\n",
+		"tests/skills/helm/fixtures/good/Chart.yaml": "apiVersion: v2\nname: good\n",
+		"internal/thing/testdata/main.tf":            "resource \"null_resource\" \"x\" {}\n",
+		".claude/worktrees/copy/Cargo.toml":          "[package]\nname = \"y\"\n",
+		".github/workflows/ci.yml":                   "on: push\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"rust", "helm", "terraform"} {
+		if slices.Contains(r.Packs, p) {
+			t.Errorf("%s detected from fixtures/testdata/.claude: %v", p, r.Packs)
+		}
+	}
+	for _, p := range []string{"go", "cicd"} {
+		if !slices.Contains(r.Packs, p) {
+			t.Errorf("%s should still be detected: %v", p, r.Packs)
+		}
+	}
+}
