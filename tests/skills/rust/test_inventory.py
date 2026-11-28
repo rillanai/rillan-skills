@@ -223,6 +223,32 @@ class InventoryEdgeCases(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual([r[3] for r in read_csv(out / "item_index.csv")[1:]], ["ok"])
 
+    def test_hidden_and_excluded_copies_not_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = "pub fn one() { unsafe { } }\n"
+            manifest = '[package]\nname = "w"\nversion = "0.1.0"\nedition = "2021"\n'
+            write(tmp, "Cargo.toml", manifest)
+            write(tmp, "src/lib.rs", src)
+            for copy in (".claude/worktrees/agent-x", "vendor/dep", "target/debug/build/x", "gen/dup"):
+                write(tmp, f"{copy}/Cargo.toml", manifest.replace('"w"', '"copy"'))
+                write(tmp, f"{copy}/src/lib.rs", src)
+            out = Path(tmp) / "out"
+            res = run_script("rust", "inventory.py", "--root", tmp, "--out", out, "--no-cargo", "--exclude", "gen/*")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual([r[0] for r in read_csv(out / "crate_index.csv")[1:]], ["w"])
+            self.assertEqual([r[3] for r in read_csv(out / "item_index.csv")[1:]], ["one"])
+            self.assertEqual(len(read_csv(out / "tallies.csv")), 2)
+            for line in ("- .claude/ (hidden)", "- gen/dup/ (--exclude)", "- target/ (default skip)",
+                         "- vendor/ (default skip)"):
+                self.assertIn(line, res.stdout)
+
+    def test_summary_only_without_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_script("rust", "inventory.py", "--root", WS, "--no-cargo", cwd=tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("# Rust audit inventory", res.stdout)
+            self.assertEqual(os.listdir(tmp), [])
+
     def test_usage_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(run_script("rust", "inventory.py", "--root", Path(tmp) / "missing").returncode, 2)

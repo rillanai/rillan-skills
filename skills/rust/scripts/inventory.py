@@ -41,6 +41,7 @@ be read.
 import argparse
 import bisect
 import csv
+import fnmatch
 import json
 import os
 import re
@@ -58,7 +59,7 @@ CLIPPY_LINTS = {
     "clippy::undocumented_unsafe_blocks",
     "clippy::missing_safety_doc",
 }
-SKIP_DIRS = {"target", "node_modules"}
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
 TEST_ATTRS = {"test", "rstest", "test_case", "quickcheck"}
 LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib"}
 DOCTEST_INFO = {"", "rust", "ignore", "no_run", "should_panic", "compile_fail", "test_harness"}
@@ -1004,31 +1005,54 @@ def is_under(p, root):
         return False
 
 
+def skip_reason(name, rel, excludes, is_dir):
+    if name.startswith("-"):
+        return "name starts with '-'"
+    if is_dir and name.startswith("."):
+        return "hidden"
+    if is_dir and name in SKIP_DIRS:
+        return "default skip"
+    if excluded(rel, excludes):
+        return "--exclude"
+    return None
+
+
 def walk(root, excludes):
-    """(manifests, rust files) under root, skipping target/, hidden dirs and
-    --exclude prefixes."""
-    manifests, rs = [], []
+    """(manifests, rust files, skipped) under root. Hidden dirs, SKIP_DIRS,
+    names starting with '-' and --exclude matches are skipped; skipped is a
+    list of (relative path, reason)."""
+    manifests, rs, skipped = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
         rel = d.relative_to(root).as_posix()
-        dirnames[:] = sorted(
-            n
-            for n in dirnames
-            if not n.startswith((".", "-")) and n not in SKIP_DIRS and not excluded(f"{rel}/{n}" if rel != "." else n, excludes)
-        )
+        keep = []
+        for n in sorted(dirnames):
+            reln = f"{rel}/{n}" if rel != "." else n
+            why = skip_reason(n, reln, excludes, True)
+            if why:
+                skipped.append((reln + "/", why))
+            else:
+                keep.append(n)
+        dirnames[:] = keep
         for f in sorted(filenames):
-            relf = f"{rel}/{f}" if rel != "." else f
-            if f.startswith("-") or excluded(relf, excludes):
+            if f != "Cargo.toml" and not f.endswith(".rs"):
                 continue
-            if f == "Cargo.toml":
+            relf = f"{rel}/{f}" if rel != "." else f
+            why = skip_reason(f, relf, excludes, False)
+            if why:
+                skipped.append((relf, why))
+            elif f == "Cargo.toml":
                 manifests.append(d / f)
-            elif f.endswith(".rs"):
+            else:
                 rs.append(d / f)
-    return manifests, rs
+    return manifests, rs, skipped
 
 
 def excluded(rel, excludes):
-    return any(rel == e or rel.startswith(e.rstrip("/") + "/") for e in excludes)
+    """--exclude GLOB matches the relative path itself or one of its parents."""
+    parts = rel.split("/")
+    prefixes = ["/".join(parts[: k + 1]) for k in range(len(parts))]
+    return any(fnmatch.fnmatchcase(x, g) for g in excludes for x in prefixes)
 
 
 # ---------------------------------------------------------------------------
@@ -1170,8 +1194,10 @@ def main(argv=None):
     ap.add_argument("--root", default=".", help="Cargo workspace or crate to inventory (default: .)")
     ap.add_argument("--out", metavar="DIR", help="directory to create and write the CSVs into (summary still goes to stdout)")
     ap.add_argument("--chunk", type=int, default=500, help="max data rows per CSV part (default: 500, per audit.md)")
-    ap.add_argument("--exclude", action="append", default=[], metavar="PATH",
-                    help="path relative to --root to skip (repeatable), e.g. vendored or generated code")
+    ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="glob matched against paths relative to --root to skip (repeatable), e.g. 'gen/*' or "
+                         "'crates/legacy'; hidden dirs, node_modules, vendor, target, dist, build and __pycache__ "
+                         "are always skipped")
     ap.add_argument("--no-cargo", action="store_true", help="do not run cargo even if present; read Cargo.toml files instead")
     ap.add_argument("--clippy", action="store_true",
                     help=f"also run `{CLIPPY_CMD}` (offline, --locked, into a temp target dir) and add its findings")
@@ -1183,7 +1209,7 @@ def main(argv=None):
         ap.error(f"--root {args.root!r} is not a directory")
 
     excludes = [e.strip("/").replace("\\", "/") for e in args.exclude]
-    manifests, rs_files = walk(root, excludes)
+    manifests, rs_files, skipped = walk(root, excludes)
     cargo = None if args.no_cargo else shutil.which("cargo")
     notes, failed = [], False
     pkgs, ws_root, pkg_ids = None, None, {}
@@ -1393,6 +1419,14 @@ def main(argv=None):
     if unreviewed:
         for u in sorted(unreviewed):
             p(f"- {u} (not inside a scanned Cargo package)")
+    else:
+        p("- none")
+    p()
+    p("## Skipped during discovery")
+    p()
+    if skipped:
+        for path, why in skipped:
+            p(f"- {path} ({why})")
     else:
         p("- none")
     if written:
