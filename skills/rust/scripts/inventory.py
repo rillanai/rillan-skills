@@ -28,12 +28,19 @@ files and their earlier .partNN chunks are replaced):
   tallies.csv      crate, file, line, category, enclosing_fn, safety_comment,
                    detail, context, basis
 
-A Markdown summary always goes to stdout. The script never writes to the
-checkout: --clippy builds into a temporary target directory it removes, and
-runs only with --offline --locked against an existing Cargo.lock.
+A Markdown summary always goes to stdout. Without --clippy the script only
+reads the checkout and runs nothing from it.
 
-Exit codes: 0 success; 1 cargo metadata or the requested clippy run failed
-(outputs still written from the lexical scan); 2 usage error or no Cargo
+--clippy (off by default) compiles the workspace, which EXECUTES REPOSITORY
+CODE: build.rs scripts and proc macros run with your privileges and may touch
+the network or the filesystem, including the checkout. It is not sandboxed;
+use it only on code you trust. Cargo itself runs --offline --locked against an
+existing Cargo.lock (skipped when there is none) and builds into a temporary
+target directory that is removed afterwards.
+
+Exit codes: 0 success; 1 cargo metadata or the requested clippy run failed,
+or a directory or file could not be read (outputs are still written from what
+was scanned, and the gaps are listed under UNREVIEWED/INACCESSIBLE); 2 usage error or no Cargo
 package under --root; 3 cargo is not on PATH and no Cargo.toml package could
 be read.
 """
@@ -293,7 +300,7 @@ class FileScan:
                 self.comments_by_line.setdefault(ln, []).append(c)
         self.doc_starts = sorted(c[0] for c in self.comments if c[3])
         self.items = []  # dicts
-        self.mod_decls = {}  # name -> (feature preds, is_test)
+        self.mod_decls = {}  # module path relative to this file -> (feature preds, is_test)
         self.fns = []  # (open_idx, close_idx, qualname, attrs)
         self.inner_attrs = []
         self.tests = 0
@@ -361,7 +368,9 @@ class FileScan:
         prev_end = self.toks[seg_begin - 1].end if seg_begin > 0 else 0
         preds = cfg_preds(attrs)
         feat = scope["feat"] + feature_preds(preds)
-        test = scope["test"] or any(is_test_pred(p) for p in preds)
+        test = scope["test"] or any(is_test_pred(p) for p in preds) or any(
+            attr_path(a).split("::")[-1] in TEST_ATTRS for a in attrs
+        )
         vis_tok = i
         vis = None
         if self.t(i) == "pub":
@@ -466,7 +475,7 @@ class FileScan:
                     self.parse_scope(hdr + 1, close, sub)
                 return close + 1
             if kw == "mod":
-                self.mod_decls[name] = (feat, test)
+                self.mod_decls[tuple(scope["path"]) + (name,)] = (feat, test)
             return hdr + 1
         if kw == "impl":
             hdr = self.find_end(i + 1, end, True)
@@ -657,22 +666,37 @@ class FileScan:
                     handle = "discarded" if nxt == ";" else ("tail" if nxt == "}" else "other")
                 else:
                     handle = "other"
-                detached = handle in ("discarded", "let_underscore")
-                rows.append(
-                    (
-                        self.line(tk.start),
-                        "spawn",
-                        self.enclosing_fn(i),
-                        "",
-                        f"call={'::'.join(path)};handle={handle};detached={'yes' if detached else 'no'}",
-                        tk.start,
-                    )
-                )
+                if handle in ("discarded", "let_underscore"):
+                    detached = "yes"
+                elif handle == "awaited":
+                    detached = "no"
+                else:
+                    detached = "unknown"
+                detail = f"call={'::'.join(path)};handle={handle};detached={detached}"
+                if handle == "bound":
+                    detail += ";" + self.binding_use(s, close)
+                rows.append((self.line(tk.start), "spawn", self.enclosing_fn(i), "", detail, tk.start))
             elif x == "let" and tk.kind == "id":
                 row = self.lock_guard(i)
                 if row:
                     rows.append(row)
         return rows
+
+    def binding_use(self, s, close):
+        """Evidence for a `let h = spawn(..)` / `h = spawn(..)` handle: its name
+        and its next use in the enclosing block (drop, another use, or none)."""
+        name = self.t(s - 2)
+        if self.toks[s - 2].kind != "id" or name in ("mut", "let"):
+            return "binding=?"
+        block = self.parent[s]
+        bclose = self.match.get(block, len(self.toks) - 1) if block >= 0 else len(self.toks) - 1
+        for m in range(close + 1, bclose):
+            if self.t(m) == name and self.toks[m].kind == "id" and self.t(m - 1) not in (".", "::"):
+                line = self.line(self.toks[m].start)
+                if self.t(m - 2) == "drop" and self.t(m - 1) == "(" and self.t(m + 1) == ")":
+                    return f"binding={name};next_use=drop@{line}"
+                return f"binding={name};next_use={line}"
+        return f"binding={name};next_use=none"
 
     def fn_name_at(self, unsafe_idx):
         for o, c, name, _ in self.fns:
@@ -1018,17 +1042,23 @@ def skip_reason(name, rel, excludes, is_dir):
 
 
 def walk(root, excludes):
-    """(manifests, rust files, skipped) under root. Hidden dirs, SKIP_DIRS,
+    """(manifests, rust files, skipped, errors) under root. Hidden dirs, SKIP_DIRS,
     names starting with '-' and --exclude matches are skipped; skipped is a
     list of (relative path, reason)."""
-    manifests, rs, skipped = [], [], []
-    for dirpath, dirnames, filenames in os.walk(root):
+    manifests, rs, skipped, errors = [], [], [], []
+
+    def onerror(exc):
+        where = Path(exc.filename) if getattr(exc, "filename", None) else root
+        rel_err = where.relative_to(root).as_posix() if is_under(where, root) else str(where)
+        errors.append(f"{rel_err}/ ({exc.__class__.__name__}: unreadable directory)")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
         d = Path(dirpath)
         rel = d.relative_to(root).as_posix()
         keep = []
         for n in sorted(dirnames):
             reln = f"{rel}/{n}" if rel != "." else n
-            why = skip_reason(n, reln, excludes, True)
+            why = "symlink" if (d / n).is_symlink() else skip_reason(n, reln, excludes, True)
             if why:
                 skipped.append((reln + "/", why))
             else:
@@ -1045,7 +1075,7 @@ def walk(root, excludes):
                 manifests.append(d / f)
             else:
                 rs.append(d / f)
-    return manifests, rs, skipped
+    return manifests, rs, skipped, errors
 
 
 def excluded(rel, excludes):
@@ -1165,7 +1195,7 @@ def write_csv(out, name, header, rows, chunk):
     """Write NAME.csv, or NAME.partNN.csv chunks of at most `chunk` rows. Stale
     copies of this output from an earlier run (and nothing else) are removed."""
     rows = list(rows)
-    own = re.compile(re.escape(name) + r"(\.part\d{2,})?\.csv")
+    own = re.compile(re.escape(name) + r"(\.part\d+)?\.csv")
     for old in out.iterdir():
         if old.is_file() and own.fullmatch(old.name):
             old.unlink()
@@ -1200,7 +1230,10 @@ def main(argv=None):
                          "dist, build, __pycache__ and testdata are always skipped")
     ap.add_argument("--no-cargo", action="store_true", help="do not run cargo even if present; read Cargo.toml files instead")
     ap.add_argument("--clippy", action="store_true",
-                    help=f"also run `{CLIPPY_CMD}` (offline, --locked, into a temp target dir) and add its findings")
+                    help=f"also run `{CLIPPY_CMD}` and add its findings. WARNING: this compiles the workspace, "
+                         "so build.rs scripts and proc macros from the repository execute (not sandboxed; they may "
+                         "touch the network or filesystem). Use only on code you trust. Runs --offline --locked into "
+                         "a temporary target dir; skipped without a Cargo.lock")
     args = ap.parse_args(argv)
     if args.chunk < 1:
         ap.error("--chunk must be at least 1")
@@ -1209,7 +1242,7 @@ def main(argv=None):
         ap.error(f"--root {args.root!r} is not a directory")
 
     excludes = [e.strip("/").replace("\\", "/") for e in args.exclude]
-    manifests, rs_files, skipped = walk(root, excludes)
+    manifests, rs_files, skipped, walk_errors = walk(root, excludes)
     cargo = None if args.no_cargo else shutil.which("cargo")
     notes, failed = [], False
     pkgs, ws_root, pkg_ids = None, None, {}
@@ -1223,6 +1256,13 @@ def main(argv=None):
         else:
             pkg_ids = {p["id"]: p["name"] for p in pkgs}
             meta_basis = "cargo-metadata"
+            # apply the same discovery skips / --exclude as the lexical scan
+            found = {m.resolve() for m in manifests}
+            for pk in pkgs:
+                if pk["manifest"] not in found:
+                    notes.append(f"workspace member {pk['name']} ({pk['manifest'].relative_to(root).as_posix()}) "
+                                 "skipped by discovery rules / --exclude")
+            pkgs = [pk for pk in pkgs if pk["manifest"] in found]
     elif not args.no_cargo:
         notes.append("cargo metadata unavailable: cargo not found on PATH; crate list read from Cargo.toml files (INFERENCE)")
     else:
@@ -1241,19 +1281,21 @@ def main(argv=None):
     # assign files to the deepest package dir; files under a non-package manifest are unreviewed
     pkg_dirs = {p["dir"]: p for p in pkgs}
     manifest_dirs = sorted({m.parent for m in manifests}, key=lambda d: -len(d.parts))
-    unreviewed = []
+    unreviewed = list(walk_errors)
+    failed = failed or bool(walk_errors)
     per_file = []  # (pkg, path, scan, module, ctx)
     for f in rs_files:
         owner = next((d for d in manifest_dirs if is_under(f, d)), None)
         pkg = pkg_dirs.get(owner) if owner else None
         rel = f.relative_to(root).as_posix()
         if pkg is None:
-            unreviewed.append(rel)
+            unreviewed.append(f"{rel} (not inside a scanned Cargo package)")
             continue
         try:
             scan = FileScan(f.read_text(encoding="utf-8", errors="replace"))
         except (OSError, RecursionError) as exc:
-            unreviewed.append(f"{rel} ({exc.__class__.__name__})")
+            unreviewed.append(f"{rel} ({exc.__class__.__name__}: unreadable or unparseable)")
+            failed = True
             continue
         segs, ctx, _ = module_of(pkg, f)
         per_file.append((pkg, f, scan, segs, ctx))
@@ -1272,11 +1314,14 @@ def main(argv=None):
         if scan is not None:
             preds = cfg_preds(scan.inner_attrs)
             feat, test = feature_preds(preds), any(is_test_pred(p) for p in preds)
-        parent = by_mod.get((pname, tuple(segs[:-1])))
-        if len(segs) > 1 and parent:
-            pf, pt = file_gate(pname, segs[:-1])
-            df, dt = parent[0].mod_decls.get(segs[-1], ([], False))
-            feat, test = pf + df + feat, pt or dt or test
+        # the nearest ancestor *file* declares this one, possibly inside inline mods
+        for k in range(len(segs) - 1, 0, -1):
+            parent = by_mod.get((pname, tuple(segs[:k])))
+            if parent:
+                pf, pt = file_gate(pname, segs[:k])
+                df, dt = parent[0].mod_decls.get(tuple(segs[k:]), ([], False))
+                feat, test = pf + df + feat, pt or dt or test
+                break
         gates[key] = (feat, test)
         return gates[key]
 
@@ -1410,6 +1455,7 @@ def main(argv=None):
     p(f"- lock guards alive at a later `.await`: {count('lock_across_await')} candidates")
     p(f"- entrypoints: {count('entrypoint')}")
     if clippy_note is not None:
+        p("- clippy executed repository code (build.rs, proc macros) without a sandbox; use --clippy only on trusted code")
         n_clippy = sum(1 for r in tallies if r[8] == "clippy")
         p(f"- clippy: {clippy_note}; {n_clippy} findings (basis `clippy`)")
     p(f"- exact answer for unsafe docs and locks across `.await`: `{CLIPPY_CMD}`" + ("" if args.clippy else " (or rerun with --clippy)"))
@@ -1418,7 +1464,7 @@ def main(argv=None):
     p()
     if unreviewed:
         for u in sorted(unreviewed):
-            p(f"- {u} (not inside a scanned Cargo package)")
+            p(f"- {u}")
     else:
         p("- none")
     p()

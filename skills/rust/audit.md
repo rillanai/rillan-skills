@@ -126,6 +126,8 @@ python3 <skill-dir>/scripts/inventory.py --root /path/to/repo --out /tmp/rust-in
 # add --clippy for exact unsafe-doc and lock-across-.await findings (offline, needs Cargo.lock)
 ```
 
+`--clippy` compiles the workspace, so the repository's `build.rs` scripts and proc macros execute, unsandboxed, and may touch the network or filesystem. Use it only on code the user trusts, and say in the audit when it was not run.
+
 It prints a Markdown summary and writes `workspace.csv`, `crate_index.csv`, `item_index.csv`, `files.csv` and `tallies.csv` (split into `.partNN` files at 500 rows). Crate facts come from `cargo metadata`, or from `Cargo.toml` when cargo is missing; items and tallies come from a lexical scan and are labelled `INFERENCE`. Cite the file:line it reports and read the code before any verdict. If it cannot run, gather the same evidence by hand with `cargo metadata --format-version 1 --no-deps --offline`, `rg -n '\bunsafe\b|tokio::spawn|\.lock\(\)'`, and file reads.
 
 ### PHASE 1 - Inventory + Entrypoints
@@ -157,7 +159,7 @@ Using phase 1 and 2 evidence:
 - identify leakage between transport, domain, and persistence
 - assess transaction boundaries, idempotency, and dependency direction
 - enumerate every `unsafe` block (start from the `unsafe_*` rows of `tallies.csv`; `safety_comment` records only whether a comment precedes it) with: file, function, `// SAFETY:` justification (or its absence), apparent invariants, audit verdict (`SOUND` / `QUESTIONABLE` / `UNSOUND` / `UNVERIFIED`)
-- enumerate every detached `tokio::spawn` (no join handle stored; `spawn` rows with `detached=yes`); flag cancellation behavior
+- enumerate every detached `tokio::spawn` (no join handle stored; `spawn` rows with `detached=yes`, then read every `detached=unknown` row: a bound handle that is dropped or never used also detaches); flag cancellation behavior
 - enumerate `Mutex`-across-`.await` instances (`lock_across_await` candidates, confirmed by `clippy:await_holding_lock` rows when run with `--clippy`) and shared mutable state patterns
 - tallies are raw evidence; the verdicts above stay your judgment after reading the code
 - assess feature-flag interactions (additive? non-additive? combinations tested in CI?)
