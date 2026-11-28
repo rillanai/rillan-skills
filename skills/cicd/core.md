@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # CI/CD Core Principles
 
 ## Purpose
@@ -16,11 +16,11 @@ This skill is the platform-agnostic layer. It defines what good pipelines look l
 - When this skill conflicts with casual convenience, follow this skill.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the existing pipeline files (`.github/workflows/*.yml`, `azure-pipelines.yml`, `.gitlab-ci.yml`, `Jenkinsfile`) before proposing changes — pipelines drift fast.
 - Run the pipeline locally where possible (`act` for Actions, `gh workflow run`, `az pipelines run`, `gitlab-runner exec`) to verify behavior before merging.
-- Issue independent tool calls (reading multiple workflows, inspecting cache config, checking secrets) in parallel.
+- Issue independent tool calls (reading multiple workflows, inspecting cache config, checking secrets) in parallel when your host supports it; otherwise run them sequentially.
 - For any pipeline change, verify in a feature branch first; do not alter the default-branch pipeline in place without a rehearsal run.
 
 ## Core Principles
