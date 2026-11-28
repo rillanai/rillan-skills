@@ -6,11 +6,14 @@ The fixture directory has no __init__.py and no test*.py names, so unittest
 discovery never imports it; the script itself only parses it with ast."""
 
 import csv
+import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from unittest import mock
 
 from tests.skills._util import load_script, run_script
 
@@ -177,6 +180,9 @@ class InventoryBehaviour(unittest.TestCase):
         (out / "symbol_index.csv").write_text("stale\n", encoding="utf-8")
         (out / "symbol_index.part07.csv").write_text("stale\n", encoding="utf-8")
         (out / "notes.txt").write_text("keep\n", encoding="utf-8")
+        # Look-alikes of chunk names that the script never writes must survive.
+        (out / "symbol_index.part01.backup.csv").write_text("keep\n", encoding="utf-8")
+        (out / "symbol_index.part-notes.csv").write_text("keep\n", encoding="utf-8")
         res = run_script("python", "inventory.py", "--root", root, "--out", out)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         names = sorted(p.name for p in out.iterdir())
@@ -185,6 +191,8 @@ class InventoryBehaviour(unittest.TestCase):
         self.assertNotIn("symbol_index.csv", names)
         self.assertNotIn("symbol_index.part07.csv", names)
         self.assertIn("notes.txt", names)
+        self.assertIn("symbol_index.part01.backup.csv", names)
+        self.assertIn("symbol_index.part-notes.csv", names)
         p1 = read_csv(out / "symbol_index.part01.csv")
         p2 = read_csv(out / "symbol_index.part02.csv")
         self.assertEqual(len(p1), 501)  # header + 500
@@ -218,6 +226,125 @@ class InventoryBehaviour(unittest.TestCase):
         else:
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("new.py: parse error: SyntaxError", res.stdout)
+
+
+def symbols_of(testcase, source, name="m.py"):
+    """Run the script on a one-file checkout; return (result, symbol rows by qualname)."""
+    root = testcase.tmp / "one"
+    root.mkdir(exist_ok=True)
+    (root / name).write_text(source, encoding="utf-8")
+    out = testcase.tmp / "one-out"
+    res = run_script("python", "inventory.py", "--root", root, "--out", out)
+    got = read_csv(out / "symbol_index.csv")
+    head = got[0]
+    return res, {r[head.index("qualname")]: dict(zip(head, r)) for r in got[1:]}
+
+
+class InventoryRegressions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_all_mutations_make_visibility_inference(self):
+        cases = {
+            "append": "__all__ = ['a']\n__all__.append('b')\n",
+            "extend": "__all__ = ['a']\n__all__.extend(['b'])\n",
+            "augassign": "__all__ = ['a']\n__all__ += ['b']\n",
+            "conditional": "import sys\n__all__ = ['a']\nif sys.platform:\n    __all__ = ['a', 'b']\n",
+        }
+        for label, head in cases.items():
+            with self.subTest(case=label):
+                res, rows = symbols_of(self, head + "def a(): pass\ndef b(): pass\n")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                for q in ("a", "b"):
+                    self.assertEqual(rows[q]["visibility"], "public")
+                    self.assertEqual(rows[q]["visibility_basis"], "INFERENCE: dynamic __all__")
+        res, rows = symbols_of(self, "__all__ = ['a']\ndef a(): pass\ndef b(): pass\n")
+        self.assertEqual((rows["b"]["visibility"], rows["b"]["visibility_basis"]), ("private", "__all__"))
+
+    def test_definitions_in_compound_statements(self):
+        src = (
+            "import contextlib\n"
+            "for _i in range(1):\n    def in_for(): pass\nelse:\n    def in_for_else(): pass\n"
+            "async def outer():\n    async for _x in y():\n        def in_async_for(): pass\n"
+            "while False:\n    def in_while(): pass\n"
+            "with contextlib.suppress(Exception):\n    def in_with(): pass\n"
+            "try:\n    def in_try(): pass\nexcept Exception:\n    def in_except(): pass\n"
+            "finally:\n    def in_finally(): pass\n"
+            "match 1:\n    case 1:\n        def in_match(): pass\n    case _:\n        CONST_IN_MATCH = 2\n"
+            "if __name__ == '__main__':\n    def in_main(): pass\nelse:\n    def in_main_else(): pass\n"
+        )
+        res, rows = symbols_of(self, src)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for q in ("in_for", "in_for_else", "outer.<locals>.in_async_for", "in_while", "in_with",
+                  "in_try", "in_except", "in_finally", "in_match", "CONST_IN_MATCH",
+                  "in_main", "in_main_else", "__main__"):
+            self.assertIn(q, rows)
+        self.assertEqual(rows["in_main"]["kind"], "function")
+
+    def test_unreadable_metadata_is_reported(self):
+        root = self.tmp / "meta"
+        root.mkdir()
+        (root / "pyproject.toml").write_bytes(b'[project]\nname = "caf\xe9"\n')
+        (root / "requirements.txt").write_text("ok>=1\n", encoding="utf-8")
+        (root / "m.py").write_text("def f(): pass\n", encoding="utf-8")
+        out = self.tmp / "meta-out"
+        res = run_script("python", "inventory.py", "--root", root, "--out", out)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        unrev = read_csv(out / "unreviewed.csv")
+        self.assertEqual([r[:2] for r in unrev[1:]], [["pyproject.toml", "unreadable"]])
+        self.assertIn("not UTF-8", unrev[1][2])
+        self.assertEqual(read_csv(out / "dependencies.csv")[1], ["requirements.txt", "requirements file", "requirements", "ok>=1"])
+        self.assertEqual(len(read_csv(out / "symbol_index.csv")), 2)
+
+    def test_metadata_oserror_is_reported(self):
+        mod = load_script("python", "inventory.py")
+        root = self.tmp / "os"
+        root.mkdir()
+        (root / "setup.cfg").write_text("[metadata]\nname = x\n", encoding="utf-8")
+        real = Path.read_text
+
+        def boom(self, *a, **k):
+            if self.name == "setup.cfg":
+                raise PermissionError(13, "Permission denied")
+            return real(self, *a, **k)
+
+        with mock.patch.object(Path, "read_text", boom), mock.patch("sys.stdout"):
+            code = mod.main(["--root", str(root), "--out", str(self.tmp / "os-out")])
+        self.assertEqual(code, 1)
+        unrev = read_csv(self.tmp / "os-out" / "unreviewed.csv")
+        self.assertEqual(unrev[1:], [["setup.cfg", "unreadable", "Permission denied"]])
+
+    def test_walk_errors_are_reported(self):
+        mod = load_script("python", "inventory.py")
+        root = self.tmp / "w"
+        (root / "pkg").mkdir(parents=True)
+        (root / "ok.py").write_text("def f(): pass\n", encoding="utf-8")
+        real_walk = os.walk
+
+        def walk(top, onerror=None, **kw):
+            onerror(PermissionError(13, "Permission denied", str(root / "locked")))
+            yield from real_walk(top, onerror=onerror, **kw)
+
+        with mock.patch.object(mod.os, "walk", walk), mock.patch("sys.stdout"):
+            code = mod.main(["--root", str(root), "--out", str(self.tmp / "w-out")])
+        self.assertEqual(code, 1)
+        unrev = read_csv(self.tmp / "w-out" / "unreviewed.csv")
+        self.assertEqual(unrev[1:], [["locked", "unreadable", "directory: Permission denied"]])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions as a non-root user")
+    def test_unlistable_directory_real(self):
+        root = self.tmp / "perm"
+        locked = root / "locked"
+        locked.mkdir(parents=True)
+        (locked / "hidden.py").write_text("x = 1\n", encoding="utf-8")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        res = run_script("python", "inventory.py", "--root", root, "--out", self.tmp / "perm-out")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("locked: unreadable", res.stdout)
 
 
 class TomlReader(unittest.TestCase):

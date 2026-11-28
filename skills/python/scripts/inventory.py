@@ -351,14 +351,36 @@ def rel(path, root):
     return path.relative_to(root).as_posix()
 
 
+def is_file(path):
+    """Path.is_file() that treats an unreadable parent as "no" on every Python
+    version (3.10 raises PermissionError where later versions return False)."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def is_dir(path):
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def is_venv(path):
-    return (path / "pyvenv.cfg").is_file()
+    return is_file(path / "pyvenv.cfg")
 
 
 def walk(root, excludes, out_dir):
     """Yield (files, skipped) for the checkout, both sorted by path."""
     files, skipped = [], []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def onerror(exc):
+        where = Path(exc.filename) if exc.filename else root
+        rp = rel(where, root) if where != root else "."
+        skipped.append((rp, "unreadable", f"directory: {exc.strerror or exc}"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         here = Path(dirpath)
         keep = []
         for d in sorted(dirnames):
@@ -373,7 +395,7 @@ def walk(root, excludes, out_dir):
             elif d in SKIP_DIRS or d.endswith(".egg-info"):
                 skipped.append((rp, "skipped directory", "vendored, build or virtualenv tree"))
             elif p.is_symlink():
-                skipped.append((rp, "skipped directory", "symlink not followed"))
+                skipped.append((rp, "symlink", "directory symlink not followed"))
             elif is_venv(p):
                 skipped.append((rp, "skipped directory", "virtualenv (pyvenv.cfg)"))
             elif out_dir is not None and p.resolve() == out_dir:
@@ -389,7 +411,7 @@ def walk(root, excludes, out_dir):
             if any(fnmatch.fnmatch(rp, pat) for pat in excludes):
                 skipped.append((rp, "excluded", "--exclude"))
             elif p.is_symlink():
-                skipped.append((rp, "skipped file", "symlink not followed"))
+                skipped.append((rp, "symlink", "file symlink not followed"))
             else:
                 files.append(p)
     files.sort(key=lambda p: rel(p, root))
@@ -492,7 +514,7 @@ def add_deps(proj, rp, source, group, reqs):
 def read_pyproject(proj, path, root):
     rp = rel(path, root)
     base = path.parent
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig")
     try:
         data = parse_toml(text)
     except TomlError as exc:
@@ -545,7 +567,7 @@ def read_pyproject(proj, path, root):
 
     def root_dir(d, evidence):
         p = (base / d).resolve()
-        if p.is_dir() and (p == root or root in p.parents):
+        if is_dir(p) and (p == root or root in p.parents):
             proj.source_roots.setdefault(rel(p, root) if p != root else ".", evidence)
 
     pkg_dir = dig(data, "tool", "setuptools", "package-dir")
@@ -568,7 +590,7 @@ def read_pyproject(proj, path, root):
 
 def read_setup_cfg(proj, path, root):
     rp = rel(path, root)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig")
     cfg = configparser.ConfigParser(interpolation=None)
     try:
         cfg.read_string(text, source=rp)
@@ -584,7 +606,7 @@ def read_setup_cfg(proj, path, root):
             k, _, v = line.partition("=")
             if k.strip() == "" and v.strip():
                 d = (path.parent / v.strip()).resolve()
-                if d.is_dir() and (d == root or root in d.parents):
+                if is_dir(d) and (d == root or root in d.parents):
                     proj.source_roots.setdefault(rel(d, root), f"{rp} [options] package_dir")
     if cfg.has_section("options.entry_points"):
         for group in sorted(cfg.options("options.entry_points")):
@@ -609,7 +631,7 @@ def read_setup_cfg(proj, path, root):
 
 def read_ini_harness(proj, path, root):
     rp = rel(path, root)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig")
     for section, name in (("[pytest]", "pytest"), ("[tox]", "tox"), ("[tool:pytest]", "pytest")):
         n = line_of(text, section)
         if n:
@@ -621,7 +643,7 @@ def read_ini_harness(proj, path, root):
 
 def read_requirements(proj, path, root):
     rp = rel(path, root)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig")
     reqs = []
     for line in text.splitlines():
         line = line.split(" #", 1)[0].strip()
@@ -689,7 +711,7 @@ def package_dirs(path, root):
     stopping at root (root itself counts when it is a package)."""
     d = path.parent
     out = []
-    while (d / "__init__.py").is_file():
+    while is_file(d / "__init__.py"):
         out.append(d)
         if d == root:
             break
@@ -781,31 +803,74 @@ def is_main_guard(node):
     return bool(names and consts)
 
 
+ALL_MUTATORS = {"append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse", "__iadd__"}
+
+
+def _names_all(target):
+    elts = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
+    return any(isinstance(e, ast.Name) and e.id == "__all__" for e in elts)
+
+
 def literal_all(tree):
-    """Names in a literal module-level __all__: (set, status) where status is
-    'none', 'literal' or 'dynamic'."""
+    """Names in a module's __all__: (set, status) where status is 'none',
+    'literal' or 'dynamic'. It is 'literal' only when every write is a plain
+    top-level assignment of a list/tuple of strings (the last one wins); any
+    other write (non-literal value, +=, .append/.extend/..., item assignment,
+    del, or an assignment nested in if/try/for/def) makes it 'dynamic'."""
     names, status = set(), "none"
+    top = set()
     for node in tree.body:
-        targets, value, aug = [], None, False
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             targets, value = [node.target], node.value
-        elif isinstance(node, ast.AugAssign):
-            targets, value, aug = [node.target], node.value, True
+        else:
+            continue
         if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
             continue
-        if isinstance(value, (ast.List, ast.Tuple)) and all(
+        top.add(id(node))
+        if len(targets) == 1 and isinstance(value, (ast.List, ast.Tuple)) and all(
             isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
         ):
-            if not aug:
-                names = set()
-            names |= {e.value for e in value.elts}
-            if status != "dynamic":
+            names = {e.value for e in value.elts}
+            if status == "none":
                 status = "literal"
         else:
             status = "dynamic"
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and id(node) not in top:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(_names_all(t) for t in targets):
+                status = "dynamic"
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+            tgts = [node.target] if isinstance(node, (ast.For, ast.AsyncFor)) else [
+                i.optional_vars for i in node.items if i.optional_vars is not None]
+            if any(_names_all(t) for t in tgts):
+                status = "dynamic"
+        elif isinstance(node, ast.NamedExpr) and node.target.id == "__all__":
+            status = "dynamic"
+        elif isinstance(node, ast.Delete) and any(
+            _names_all(t) or (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "__all__")
+            for t in node.targets
+        ):
+            status = "dynamic"
+        elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+              and isinstance(node.value, ast.Name) and node.value.id == "__all__"):
+            status = "dynamic"
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ALL_MUTATORS and isinstance(node.func.value, ast.Name)
+              and node.func.value.id == "__all__"):
+            status = "dynamic"
     return names, status
+
+
+# Compound statements whose suites can hold definitions. ast.Match (3.10) and
+# ast.TryStar (3.11) are looked up so older interpreters still import this.
+COMPOUND = tuple(
+    t for t in (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try,
+                getattr(ast, "TryStar", None), getattr(ast, "Match", None))
+    if t is not None
+)
 
 
 class Accountant:
@@ -860,13 +925,20 @@ class Accountant:
                     "path": self.rp, "line": node.lineno, "certainty": "exact",
                     "evidence": 'if __name__ == "__main__":',
                 })
-            elif isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith)) or type(node).__name__ == "TryStar":
-                for field in ("body", "orelse", "handlers", "finalbody"):
-                    for sub in getattr(node, field, None) or []:
-                        inner = sub.body if isinstance(sub, ast.ExceptHandler) else [sub]
-                        self.body(inner, prefix, scope, parent_private, test_class, local)
+                self.suites(node, prefix, scope, parent_private, test_class, local)
+            elif isinstance(node, COMPOUND):
+                self.suites(node, prefix, scope, parent_private, test_class, local)
             elif scope == "module" and isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self.assignment(node)
+
+    def suites(self, node, prefix, scope, parent_private, test_class, local):
+        """Visit every statement suite of a compound statement in the same scope."""
+        for field in ("body", "orelse", "handlers", "finalbody", "cases"):
+            for sub in getattr(node, field, None) or []:
+                if isinstance(sub, ast.stmt):
+                    self.body([sub], prefix, scope, parent_private, test_class, local)
+                else:  # ExceptHandler / match_case
+                    self.body(sub.body, prefix, scope, parent_private, test_class, local)
 
     def assignment(self, node):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -957,8 +1029,10 @@ OUTPUT_BASES = ["inventory", "entrypoints", "dependencies", "symbol_index", "mod
 def write_csv(out, base, cols, rows):
     """Write rows to <base>.csv, or to <base>.partNN.csv when over the limit.
     Returns the file names written."""
-    for old in list(out.glob(base + ".csv")) + list(out.glob(base + ".part[0-9][0-9]*.csv")):
-        old.unlink()
+    own = re.compile(r"^" + re.escape(base) + r"(\.part\d+)?\.csv$")
+    for old in sorted(out.iterdir()):
+        if own.match(old.name) and old.is_file():
+            old.unlink()
     chunks = [rows[i:i + CHUNK_ROWS] for i in range(0, len(rows), CHUNK_ROWS)] or [[]]
     names = []
     for n, chunk in enumerate(chunks, 1):
@@ -1049,15 +1123,24 @@ def main(argv=None):
     for p in files:
         rp = rel(p, root)
         name = p.name
+        reader = None
         if name == "pyproject.toml":
-            read_pyproject(proj, p, root)
+            reader = read_pyproject
         elif name == "setup.cfg":
-            read_setup_cfg(proj, p, root)
+            reader = read_setup_cfg
         elif name in ("tox.ini", "pytest.ini"):
-            read_ini_harness(proj, p, root)
+            reader = read_ini_harness
         elif REQ_FILE_RE.match(name):
-            read_requirements(proj, p, root)
-    if (root / "src").is_dir() and not (root / "src" / "__init__.py").is_file():
+            reader = read_requirements
+        if reader is None:
+            continue
+        try:
+            reader(proj, p, root)
+        except UnicodeDecodeError as exc:
+            proj.unreviewed.append((rp, "unreadable", f"not UTF-8 ({exc.reason} at byte {exc.start})"))
+        except OSError as exc:
+            proj.unreviewed.append((rp, "unreadable", exc.strerror or str(exc)))
+    if is_dir(root / "src") and not is_file(root / "src" / "__init__.py"):
         proj.source_roots.setdefault("src", "src/ layout (convention)")
 
     inventory, symbols, modules, packages = [], [], [], {}
