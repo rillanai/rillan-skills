@@ -1,0 +1,14 @@
+row_type,name,package,file,line,target,detail,basis
+admission_policy,memcached-size.example.com,,config/policy/size.yaml,1,,failurePolicy=Fail;validations=1,exact
+admission_policy_binding,memcached-size-binding,,config/policy/size.yaml,17,memcached-size.example.com,validationActions=Deny,exact
+manager,main,cmd,cmd/main.go,12,ctrl.NewManager,"options=LeaderElection,LeaderElectionID",exact
+reconciler,MemcachedReconciler,internal/controller,internal/controller/memcached_controller.go,29,cachev1alpha1.Memcached,registered_in=MemcachedReconciler.SetupWithManager,exact
+registration,MemcachedReconciler.SetupWithManager,internal/controller,internal/controller/memcached_controller.go,39,cachev1alpha1.Memcached,"named=""memcached"";end=Complete(r)",exact
+setup_call,main,cmd,cmd/main.go,19,controller.MemcachedReconciler.SetupWithManager,,exact
+watch,MemcachedReconciler.SetupWithManager,internal/controller,internal/controller/memcached_controller.go,40,cachev1alpha1.Memcached,verb=For,exact
+watch,MemcachedReconciler.SetupWithManager,internal/controller,internal/controller/memcached_controller.go,41,appsv1.Deployment,verb=Owns,exact
+watch,MemcachedReconciler.SetupWithManager,internal/controller,internal/controller/memcached_controller.go,42,corev1.Secret,verb=Owns;args=builder.WithPredicates(predicate.GenerationChangedPredicate{}),exact
+webhook_config,mmemcached-v1alpha1.kb.io,,config/webhook/manifests.yaml,2,/mutate-cache-example-com-v1alpha1-memcached,config=MutatingWebhookConfiguration/mutating-webhook-configuration;failurePolicy=Fail;sideEffects=None,exact
+webhook_handler,MemcachedCustomDefaulter.Default,internal/webhook/v1alpha1,internal/webhook/v1alpha1/memcached_webhook.go,26,,,exact
+webhook_marker,mmemcached-v1alpha1.kb.io,internal/webhook/v1alpha1,internal/webhook/v1alpha1/memcached_webhook.go,20,/mutate-cache-example-com-v1alpha1-memcached,"path=/mutate-cache-example-com-v1alpha1-memcached,mutating=true,failurePolicy=fail,sideEffects=None,groups=cache.example.com,resources=memcacheds,verbs=create;update,versions=v1alpha1,name=mmemcached-v1alpha1.kb.io,admissionReviewVersions=v1",exact
+webhook_registration,SetupMemcachedWebhookWithManager,internal/webhook/v1alpha1,internal/webhook/v1alpha1/memcached_webhook.go,15,cachev1alpha1.Memcached,defaulter=MemcachedCustomDefaulter,exact
