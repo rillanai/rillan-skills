@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.4.0 -->
 # Kubernetes Audit Deep Dive
 
 ## Purpose
@@ -24,7 +24,7 @@ If no `graphify-out/` directory exists, ignore this section.
 This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Every factual claim in an audit must come from a tool invocation, not inference. Read the manifest, overlay, or patch before writing the finding.
-- Render composed manifests with `kustomize build` (or `kubectl kustomize`) and validate with `kubeconform` or `kubectl apply --dry-run=server` before asserting behavior.
+- Render composed manifests before asserting behavior: run `python3 <skill-dir>/scripts/render_validate.py --root . --json` (`scripts/` next to this file) to render, schema-check, and scan every kustomization for removed APIs; fall back to `kustomize build` (or `kubectl kustomize`) plus `kubeconform` per directory. `kubectl apply --dry-run=server` needs a cluster and the user's consent.
 - Issue independent tool calls (inventory scans, multi-file reads, overlay walks, policy checks) in parallel.
 - If evidence cannot be gathered (no cluster access, missing overlays, generated manifests), record it under `UNREVIEWED/INACCESSIBLE` rather than guessing.
 
