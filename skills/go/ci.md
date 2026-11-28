@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Go CI Mode
 
 ## Purpose
@@ -15,12 +15,12 @@ This skill is the Go-specific CI layer. Pair it with `cicd/core.md` for platform
 - Keep project-specific toolchain preferences (Taskfile vs. Makefile vs. mage, Ginkgo vs. stdlib testing, goreleaser vs. hand-rolled) in the invoking prompt.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read `go.mod`, `Taskfile.yml` / `Makefile`, existing CI workflows, and the repository's tool pins before proposing changes. Go CI is usually a thin wrapper over project-defined tasks.
 - Run the jobs locally first: `task ci`, `make ci`, or the equivalent. A CI change that is never executed locally is a CI change that will fail on the runner.
 - Use `actionlint` / `az pipelines validate` to validate the workflow; use `go vet`, `go test -race`, `staticcheck`, `govulncheck` to validate the jobs.
-- Issue independent tool calls (reading workflows, taskfiles, go.mod, coverage scripts) in parallel.
+- Issue independent tool calls (reading workflows, taskfiles, go.mod, coverage scripts) in parallel when your host supports it; otherwise run them sequentially.
 
 ## Opinionated Default Toolchain
 This is the default toolchain for a modern Go project. Substitute only when the project has a clear reason.

@@ -6,7 +6,7 @@ description: Use to author, review, or revise Request for Comments (RFC) documen
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.3.1 -->
 # RFC Mode
 
 ## Purpose
@@ -21,11 +21,11 @@ An RFC is the artifact that carries a proposal through discussion to a decision.
 - When this skill conflicts with casual document habits, follow this skill.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read existing RFCs before writing a new one. Style, numbering, and the review process live in prior art.
 - When the RFC describes current state, verify that state by reading the code, config, or docs — do not describe the system from memory.
-- Issue independent tool calls (RFC directory listing, related code reads, prior-art checks) in parallel.
+- Issue independent tool calls (RFC directory listing, related code reads, prior-art checks) in parallel when your host supports it; otherwise run them sequentially.
 - When citing metrics, incidents, or constraints, confirm them from a source (dashboard, incident review, ticket) rather than paraphrasing.
 
 ## RFC vs. ADR vs. Design Doc
