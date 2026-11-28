@@ -140,6 +140,35 @@ func (m *Manifest) remove(tool, pack string) bool {
 	return false
 }
 
+// sharedBy reports whether an entry other than (tool, pack) records the
+// slash-relative file rel, ignoring entries whose tool is in ignore. Tools that
+// share a skills directory record the same files, so a file is only safe to
+// delete once no remaining entry references it.
+func (m *Manifest) sharedBy(rel, tool, pack string, ignore map[string]bool) bool {
+	for _, e := range m.Entries {
+		if (e.Tool == tool && e.Pack == pack) || ignore[e.Tool] {
+			continue
+		}
+		if contains(e.Files, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordsAt reports whether any entry records the slash-relative path rel, or
+// a file inside it when rel is a directory.
+func (m *Manifest) recordsAt(rel string) bool {
+	for _, e := range m.Entries {
+		for _, f := range e.Files {
+			if f == rel || isUnder(f, rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // changeKind classifies an install relative to a previously recorded version.
 type changeKind int
 

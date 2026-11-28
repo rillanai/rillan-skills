@@ -64,15 +64,16 @@ func TestRouterDest(t *testing.T) {
 	tgt := filepath.FromSlash("/repo")
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/repo/.claude/skills/go/SKILL.md"),
-		ToolCodex:    filepath.FromSlash("/repo/.codex/skills/go/SKILL.md"),
-		ToolOpenCode: filepath.FromSlash("/repo/.opencode/agents/go.md"),
+		ToolCodex:    filepath.FromSlash("/repo/.agents/skills/go/SKILL.md"),
+		ToolOpenCode: filepath.FromSlash("/repo/.opencode/skills/go/SKILL.md"),
+		ToolCopilot:  filepath.FromSlash("/repo/.agents/skills/go/SKILL.md"),
 	}
 	for tool, want := range cases {
 		base, ok := SkillsDir(tool, tgt, "", false)
 		if !ok {
 			t.Fatalf("%s: SkillsDir returned not-ok", tool)
 		}
-		if got := routerDest(tool, base, "go"); got != want {
+		if got := routerDest(base, "go"); got != want {
 			t.Errorf("%s: got %q want %q", tool, got, want)
 		}
 	}
@@ -82,8 +83,9 @@ func TestSkillsDirProject(t *testing.T) {
 	tgt := filepath.FromSlash("/repo")
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/repo/.claude/skills"),
-		ToolCodex:    filepath.FromSlash("/repo/.codex/skills"),
-		ToolOpenCode: filepath.FromSlash("/repo/.opencode/agents"),
+		ToolCodex:    filepath.FromSlash("/repo/.agents/skills"),
+		ToolOpenCode: filepath.FromSlash("/repo/.opencode/skills"),
+		ToolCopilot:  filepath.FromSlash("/repo/.agents/skills"),
 	}
 	for tool, want := range cases {
 		got, ok := SkillsDir(tool, tgt, "", false)
@@ -97,8 +99,9 @@ func TestSkillsDirGlobal(t *testing.T) {
 	home := filepath.FromSlash("/home/u")
 	cases := map[Tool]string{
 		ToolClaude:   filepath.FromSlash("/home/u/.claude/skills"),
-		ToolCodex:    filepath.FromSlash("/home/u/.codex/skills"),
-		ToolOpenCode: filepath.FromSlash("/home/u/.config/opencode/agent"),
+		ToolCodex:    filepath.FromSlash("/home/u/.agents/skills"),
+		ToolOpenCode: filepath.FromSlash("/home/u/.config/opencode/skills"),
+		ToolCopilot:  filepath.FromSlash("/home/u/.agents/skills"),
 	}
 	for tool, want := range cases {
 		got, ok := SkillsDir(tool, "", home, true)
@@ -142,8 +145,9 @@ func TestRunGlobalWritesUnderHome(t *testing.T) {
 	for _, rel := range []string{
 		".claude/skills/go/SKILL.md",
 		".claude/skills/go/policy.md",
-		".codex/skills/security/SKILL.md",
-		".config/opencode/agent/go.md",
+		".agents/skills/security/SKILL.md",
+		".config/opencode/skills/go/SKILL.md",
+		".config/opencode/skills/go/policy.md",
 	} {
 		if _, err := os.Stat(filepath.Join(home, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("missing %s: %v", rel, err)
@@ -236,29 +240,20 @@ func TestRunClaudeWritesTree(t *testing.T) {
 	}
 }
 
-func TestRunOpenCodeFlattens(t *testing.T) {
+func TestRunOpenCodeWritesNativeSkillDir(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Run(fixture(), Options{Target: dir, Tools: []Tool{ToolOpenCode}, Packs: []string{"go"}}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	agent := filepath.Join(dir, filepath.FromSlash(".opencode/agents/go.md"))
-	b, err := os.ReadFile(agent) //nolint:gosec // test-controlled path
-	if err != nil {
-		t.Fatalf("read agent: %v", err)
-	}
-	s := string(b)
-	// Single self-contained file: router frontmatter first, then each mode body.
-	if !strings.HasPrefix(s, "---\nname: go\n") {
-		t.Error("flattened agent should start with router frontmatter")
-	}
-	for _, want := range []string{"## dev", "## policy"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("flattened agent missing mode heading %q", want)
+	// OpenCode now loads the same SKILL.md + mode-file directory as the
+	// other tools: no flattened single-file agent.
+	for _, rel := range []string{".opencode/skills/go/SKILL.md", ".opencode/skills/go/dev.md", ".opencode/skills/go/policy.md"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("missing %s: %v", rel, err)
 		}
 	}
-	// No separate mode files for OpenCode.
-	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(".opencode/agents/go"))); err == nil {
-		t.Error("OpenCode should not create a pack directory")
+	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(".opencode/agents"))); !os.IsNotExist(err) {
+		t.Errorf("OpenCode should no longer write .opencode/agents: %v", err)
 	}
 }
 

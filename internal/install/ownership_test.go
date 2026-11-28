@@ -79,10 +79,10 @@ func TestRunRefusesUnmanagedDirWithoutRouter(t *testing.T) {
 	}
 }
 
-// F1 for OpenCode's single-file layout.
+// F1 for OpenCode at its native skills path.
 func TestRunRefusesUnmanagedOpenCodeAgent(t *testing.T) {
 	dir := t.TempDir()
-	agent := filepath.Join(dir, ".opencode", "agents", "go.md")
+	agent := filepath.Join(dir, ".opencode", "skills", "go", "SKILL.md")
 	const mine = "# my go agent\n"
 	writeTestFile(t, agent, mine)
 
