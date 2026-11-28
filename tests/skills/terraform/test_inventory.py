@@ -27,12 +27,17 @@ class InventoryBasic(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         tmp = Path(cls.tmp.name)
         # Copy the fixture so the test can add paths that should not be
-        # committed: a .terraform/ download cache and a dash-prefixed dir.
+        # committed: a .terraform/ download cache, an agent worktree copy under
+        # a hidden dir, node_modules, and a dash-prefixed dir. None is counted.
         cls.root = tmp / "repo"
         shutil.copytree(FIXTURES / "basic", cls.root)
         dl = cls.root / "envs" / "prod" / ".terraform" / "modules" / "vpc"
         dl.mkdir(parents=True)
         (dl / "main.tf").write_text('resource "aws_vpc" "downloaded" {}\n', encoding="utf-8")
+        for extra in (".claude/worktrees/copy/envs/prod", "node_modules/pkg"):
+            d = cls.root / extra
+            d.mkdir(parents=True)
+            (d / "main.tf").write_text('resource "aws_vpc" "copy" {}\n', encoding="utf-8")
         evil = cls.root / "-evil"
         evil.mkdir()
         (evil / "main.tf").write_text('resource "aws_vpc" "evil" {}\n', encoding="utf-8")
@@ -56,19 +61,24 @@ class InventoryBasic(unittest.TestCase):
         self.assertIn("resources by provider: aws=4", s)
         self.assertIn("module calls: 2 (local=1, public_registry=1); remote calls without a pin: 0", s)
         self.assertIn("module call cycles: none", s)
-        self.assertIn("UNREVIEWED (name starts with '-', not read): -evil/", s)
+        self.assertIn("UNREVIEWED (name starts with '-', not read): 1: -evil/", s)
+        self.assertIn("skipped by default (hidden, vendored or build dirs): 3: "
+                      ".claude/, envs/prod/.terraform/, node_modules/", s)
         self.assertIn("unparsed files: 0", s)
 
     def test_files_skip_terraform_dir_and_dash_paths(self):
         self.assertEqual(self.rows("files.csv"), [
             ["path", "kind"],
-            ["-evil/", "skipped"],
+            ["-evil/", "skipped:dash"],
+            [".claude/", "skipped:default"],
             ["envs/prod/.terraform.lock.hcl", "lock"],
+            ["envs/prod/.terraform/", "skipped:default"],
             ["envs/prod/main.tf", "tf"],
             ["envs/prod/outputs.tf", "tf"],
             ["envs/prod/prod.tfvars", "tfvars"],
             ["envs/prod/variables.tf", "tf"],
             ["modules/network/main.tf", "tf"],
+            ["node_modules/", "skipped:default"],
         ])
 
     def test_resource_index(self):
@@ -76,23 +86,26 @@ class InventoryBasic(unittest.TestCase):
         # `resource` add no rows; .terraform/ and -evil/ are not read.
         self.assertEqual(self.rows("resource_index.csv"), [
             ["resource_type", "logical_name", "module_path", "provider", "count_or_for_each",
-             "lifecycle_rules", "dependencies_top"],
+             "lifecycle_rules", "dependencies_top", "root_module", "file", "line"],
             ["aws_s3_bucket", "logs", "root", "aws", "count = var.n",
-             "prevent_destroy=true; ignore_changes=[tags]", ""],
+             "prevent_destroy=true; ignore_changes=[tags]", "", "envs/prod", "envs/prod/main.tf", "44"],
             ["aws_s3_bucket_policy", "logs", "root", "aws.west", "", "",
-             "aws_s3_bucket.logs;data.terraform_remote_state.core"],
-            ["data.terraform_remote_state", "core", "root", "terraform", "", "", ""],
+             "aws_s3_bucket.logs;data.terraform_remote_state.core", "envs/prod", "envs/prod/main.tf", "57"],
+            ["data.terraform_remote_state", "core", "root", "terraform", "", "", "", "envs/prod",
+             "envs/prod/main.tf", "69"],
             ["aws_subnet", "this", "module.network", "aws", "for_each = var.subnets",
-             "create_before_destroy=true", "aws_vpc.this"],
-            ["aws_vpc", "this", "module.network", "aws", "", "", ""],
+             "create_before_destroy=true", "aws_vpc.this", "envs/prod", "modules/network/main.tf", "11"],
+            ["aws_vpc", "this", "module.network", "aws", "", "", "", "envs/prod", "modules/network/main.tf", "7"],
         ])
 
     def test_module_index_and_calls(self):
         self.assertEqual(self.rows("module_index.csv"), [
             ["module", "path", "source", "source_type", "version", "inputs", "outputs",
-             "resources_managed", "purpose"],
-            ["module.network", "modules/network", "../../modules/network", "local", "", "1", "1", "2", ""],
-            ["module.vpc", "", "terraform-aws-modules/vpc/aws", "public_registry", "5.1.0", "1", "", "", ""],
+             "resources_managed", "purpose", "root_module", "file", "line"],
+            ["module.network", "modules/network", "../../modules/network", "local", "", "1", "1", "2", "",
+             "envs/prod", "envs/prod/main.tf", "33"],
+            ["module.vpc", "", "terraform-aws-modules/vpc/aws", "public_registry", "5.1.0", "1", "", "", "",
+             "envs/prod", "envs/prod/main.tf", "38"],
         ])
         self.assertEqual(self.rows("module_calls.csv")[1:], [
             ["envs/prod", "network", "../../modules/network", "local", "", "", "modules/network", "",
@@ -172,7 +185,7 @@ class InventoryEdgeCases(unittest.TestCase):
             ["bad/main.tf", "6", "unexpected end of file: missing }"],
         ])
         self.assertEqual(read_csv(out / "resource_index.csv")[1:], [
-            ["null_resource", "a", "root", "null", "", "", ""],
+            ["null_resource", "a", "root", "null", "", "", "", "good", "good/main.tf", "1"],
         ])
 
     def test_crlf_inference_nesting_cloud_and_git(self):
@@ -195,18 +208,41 @@ class InventoryEdgeCases(unittest.TestCase):
         self.assertEqual(mods["examples/demo"][0::2], ["root", "INFERENCE"])
         self.assertEqual(mods["mods/db"], ["child", "local module source from mods/app", "EVIDENCE",
                                            "module.app.module.db"])
+        # mods/app is reached from two roots, so its blocks appear once per root.
         self.assertEqual(read_csv(out / "resource_index.csv")[1:], [
-            ["aws_db_instance", "x", "module.app.module.db", "aws", "", "prevent_destroy=true", ""],
+            ["aws_db_instance", "x", "module.app.module.db", "aws", "", "prevent_destroy=true", "",
+             "examples/demo", "mods/db/main.tf", "1"],
+            ["aws_db_instance", "x", "module.app.module.db", "aws", "", "prevent_destroy=true", "",
+             "live", "mods/db/main.tf", "1"],
         ])
-        self.assertEqual([r[0] for r in read_csv(out / "module_index.csv")[1:]], [
-            "module.app", "module.app",
-            "module.app.module.db", "module.app.module.lib",
+        self.assertEqual([(r[0], r[9], r[10]) for r in read_csv(out / "module_index.csv")[1:]], [
+            ("module.app", "examples/demo", "examples/demo/main.tf"),
+            ("module.app.module.db", "examples/demo", "mods/app/main.tf"),
+            ("module.app.module.lib", "examples/demo", "mods/app/main.tf"),
+            ("module.app", "live", "live/main.tf"),
+            ("module.app.module.db", "live", "mods/app/main.tf"),
+            ("module.app.module.lib", "live", "mods/app/main.tf"),
         ])
         calls = {r[1]: (r[3], r[5]) for r in read_csv(out / "module_calls.csv")[1:]}
         self.assertEqual(calls["lib"], ("git", "ref"))
         self.assertEqual(read_csv(out / "backends.csv")[1:], [
             ["examples/demo", "none_declared", "", "", ""],
             ["live", "cloud", "live/main.tf", "2", "organization=acme; workspaces.name=live"],
+        ])
+
+    def test_exclude_globs(self):
+        res, out = self.inventory({
+            "live/main.tf": 'resource "null_resource" "a" {}\n',
+            "examples/one/main.tf": 'resource "null_resource" "b" {}\n',
+            "live/scratch.tf": 'resource "null_resource" "c" {}\n',
+        }, "--exclude", "examples/*", "--exclude", "*/scratch.tf")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped by --exclude: 2: examples/one/, live/scratch.tf", res.stdout)
+        self.assertEqual([r[:3] for r in read_csv(out / "resource_index.csv")[1:]], [["null_resource", "a", "root"]])
+        self.assertEqual(read_csv(out / "files.csv")[1:], [
+            ["examples/one/", "skipped:exclude"],
+            ["live/main.tf", "tf"],
+            ["live/scratch.tf", "skipped:exclude"],
         ])
 
     def test_cycle_is_reported(self):

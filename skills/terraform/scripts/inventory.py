@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mechanical inventory of a Terraform/OpenTofu checkout for terraform/audit.md.
 
-Walks --root (skipping .git/ and .terraform/ directories), lexes every `.tf`
+Walks --root (see "Discovery" below), lexes every `.tf`
 file with a block-level HCL lexer (comments, quoted strings with escapes and
 ${...}/%{...} templates, heredocs, nested braces), and extracts top-level block
 headers plus the specific attributes an audit inventory needs. It does not
@@ -18,7 +18,8 @@ fetched; their internals are not counted.
 Writes a summary to stdout. With --out DIR it also writes these CSVs:
 
   files.csv         path,kind  (every file; kind tf, tf_json, tfvars,
-                    tfvars_json, tftest, tfbackend, lock, tfstate, hcl, other)
+                    tfvars_json, tftest, tfbackend, lock, tfstate, hcl, other,
+                    or skipped:<default|exclude|dash> for a skipped path)
   modules.csv       one row per module directory: role, role_basis,
                     role_confidence, module addresses, callers, backend,
                     required_version, lock file, block counts
@@ -33,8 +34,11 @@ Writes a summary to stdout. With --out DIR it also writes these CSVs:
   module_calls.csv  caller_dir,name,source,source_type,version,pin,
                     resolved_dir,count_or_for_each,file,line  (call graph)
   resource_index.csv  the Phase 2 artifact, header exactly as audit.md
+                      (ending root_module,file,line evidence columns)
   module_index.csv    the Phase 2 artifact, header exactly as audit.md
-                      (`purpose` is left blank for the auditor)
+                      (`purpose` is left blank for the auditor; root_module
+                      names the root the address is relative to, and
+                      file,line locate the module block)
   errors.csv        file,line,message  (files that could not be parsed)
   fmt_check.csv     path  (only with --validate: files `fmt -check` flags)
 
@@ -47,9 +51,12 @@ blocks in a root module and blank when no root reaches the module.
 dependencies_top lists only references that resolve to a resource or data
 block declared in the same module directory.
 
-Files and directories whose name starts with `-` are not read (a name like
-that could be taken for a tool flag); they are listed in files.csv with kind
-`skipped` and in the summary.
+Discovery skips hidden directories (any name starting with `.`, which covers
+.git, .terraform and agent worktrees under .claude/), node_modules, vendor,
+target, dist, build and __pycache__, every path matching an --exclude glob, and
+names starting with `-` (a name like that could be taken for a tool flag).
+Hidden files such as .terraform.lock.hcl are still read. Skipped paths are
+listed in files.csv and summarized on stdout.
 
 --validate runs `terraform fmt -check -recursive <absolute --root>` (or `tofu`
 when terraform is absent). It is read-only and offline and writes nothing;
@@ -62,6 +69,7 @@ terraform nor tofu is on PATH.
 
 import argparse
 import csv
+import fnmatch
 import os
 import re
 import shutil
@@ -70,7 +78,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-SKIP_DIRS = {".git", ".terraform"}
+# Default discovery skips (AGENTS.md): hidden directories plus vendored and
+# build trees.
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
 IDENT_START = re.compile(r"[A-Za-z_]")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
@@ -496,28 +506,43 @@ def rel(path, root):
     return r or "."
 
 
-def walk(root, skip):
-    """Every file under root, sorted, minus SKIP_DIRS and the skip paths.
-    Also returns the paths skipped because a component starts with `-` (such
-    a name could be read as a flag by a tool)."""
-    out, dashed = [], []
+def walk(root, skip, excludes):
+    """Every file under root, sorted, plus what discovery skipped.
+
+    Skipped, as (path, reason): hidden directories and SKIP_DIRS (`default`),
+    paths matching an --exclude glob relative to root (`exclude`), the --out
+    directory (`out`), and names starting with `-` (`dash`; a name like that
+    could be taken for a tool flag)."""
+    out, skipped = [], []
+
+    def excluded(r):
+        return any(fnmatch.fnmatchcase(r, g) for g in excludes)
+
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
         keep = []
         for x in sorted(dirnames):
-            if x in SKIP_DIRS or (d / x).resolve() in skip:
-                continue
-            if x.startswith("-"):
-                dashed.append(rel(d / x, root) + "/")
-                continue
-            keep.append(x)
+            r = rel(d / x, root)
+            if (d / x).resolve() in skip:
+                skipped.append((r + "/", "out"))
+            elif x.startswith(".") or x in SKIP_DIRS:
+                skipped.append((r + "/", "default"))
+            elif excluded(r):
+                skipped.append((r + "/", "exclude"))
+            elif x.startswith("-"):
+                skipped.append((r + "/", "dash"))
+            else:
+                keep.append(x)
         dirnames[:] = keep
         for f in filenames:
-            if f.startswith("-"):
-                dashed.append(rel(d / f, root))
+            r = rel(d / f, root)
+            if excluded(r):
+                skipped.append((r, "exclude"))
+            elif f.startswith("-"):
+                skipped.append((r, "dash"))
             else:
                 out.append(d / f)
-    return sorted(out, key=lambda p: rel(p, root)), sorted(dashed)
+    return sorted(out, key=lambda p: rel(p, root)), sorted(skipped)
 
 
 class Module:
@@ -539,6 +564,7 @@ class Module:
         self.basis = ""
         self.confidence = ""
         self.addresses = []
+        self.reach = set()  # (root dir, module address)
 
 
 def settings_of(block, text, prefix=""):
@@ -678,9 +704,9 @@ def inventory_lock(mod, frel, text):
                               value(b.attrs.get("version"), text) if "version" in b.attrs else "", frel, b.line))
 
 
-def build(root, skip):
-    files, dashed = walk(root, skip)
-    file_rows = [(p, "skipped") for p in dashed]
+def build(root, skip, excludes):
+    files, skipped = walk(root, skip, excludes)
+    file_rows = []
     modules = {}
     errors = []
     locks = defaultdict(list)  # dir -> [(file, text)]; applied once modules are known
@@ -720,7 +746,7 @@ def build(root, skip):
                 inventory_lock(mod, frel, text)
             except ParseError as e:
                 errors.append((frel, str(e.line), e.message))
-    return file_rows, modules, errors
+    return file_rows, modules, errors, skipped
 
 
 def resolve_calls(modules, root):
@@ -782,27 +808,28 @@ def classify(modules, edges):
             mod.role, mod.confidence = "root", "INFERENCE"
             mod.basis = "no backend/cloud block and no local module call in the checkout"
 
-    def visit(d, addr, path):
+    def visit(top, d, addr, path):
         for name, callee in sorted(edges.get(d, [])):
             if callee in path:
                 continue
             a = f"{addr}.module.{name}" if addr else f"module.{name}"
-            modules[callee].addresses.append(a)
-            visit(callee, a, path | {callee})
+            modules[callee].reach.add((top, a))
+            visit(top, callee, a, path | {callee})
 
     for d in sorted(modules):
         if modules[d].role == "root":
-            visit(d, "", {d})
+            visit(d, d, "", {d})
     for mod in modules.values():
-        mod.addresses = sorted(set(mod.addresses))
+        mod.addresses = sorted({a for _, a in mod.reach})
 
 
 def module_prefixes(mod):
-    """Module addresses a directory is instantiated at; "" is the root module
-    itself and None means no root reaches this child."""
+    """(root dir, module address) pairs a directory is instantiated at; the
+    address "" is the root module itself and None means no root reaches it."""
+    reach = sorted(mod.reach)
     if mod.role == "root":
-        return [""] + mod.addresses
-    return mod.addresses or [None]
+        return [(mod.dir, "")] + reach
+    return reach or [("", None)]
 
 
 def deps_of(mod, toks):
@@ -871,6 +898,10 @@ def main(argv=None):
                     "without it only the summary is printed")
     ap.add_argument("--validate", action="store_true",
                     help="also run `terraform fmt -check -recursive` (read-only); exit 3 if no terraform/tofu")
+    ap.add_argument("--exclude", metavar="GLOB", action="append", default=[],
+                    help="skip paths matching GLOB, relative to --root (e.g. 'examples/*'); repeatable. "
+                         "Hidden directories and node_modules, vendor, target, dist, build and "
+                         "__pycache__ are always skipped")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -891,7 +922,8 @@ def main(argv=None):
             print("error: --validate needs terraform or tofu on PATH; neither was found", file=sys.stderr)
             return 3
 
-    file_rows, modules, errors = build(root, skip)
+    excludes = [g.replace("\\", "/").strip("/") for g in args.exclude]
+    file_rows, modules, errors, skipped = build(root, skip, excludes)
     edges = resolve_calls(modules, root)
     cycles = find_cycles(modules, edges)
     classify(modules, edges)
@@ -931,24 +963,24 @@ def main(argv=None):
                 continue
             rt = f"data.{typ}" if kind == "data" else typ
             deps = ";".join(deps_of(m, toks))
-            for pre in module_prefixes(m):
+            for root_dir, pre in module_prefixes(m):
                 mp = "root" if pre == "" else (pre or "")
-                resource_index.append((mp, rt, name, prov, cfe, rules, deps, d, f, ln))
+                resource_index.append((rt, name, mp, prov, cfe, rules, deps, root_dir, f, ln))
         for call in m.calls:
             call_rows.append((d, call["name"], call["source"], call["source_type"], call["version"], call["pin"],
                               call["resolved"], call["cfe"], call["file"], call["line"]))
             callee = modules.get(call["resolved"]) if call["resolved"] else None
-            for pre in module_prefixes(m):
+            for root_dir, pre in module_prefixes(m):
                 addr = f"{pre}.module.{call['name']}" if pre else f"module.{call['name']}"
                 module_index.append((
                     addr, call["resolved"], call["source"], call["source_type"],
                     "" if call["source_type"] == "local" else call["version"], call["inputs"],
                     callee.counts["output"] if callee else "",
                     callee.counts["resource"] + callee.counts["data"] if callee else "",
-                    "", d, call["file"], call["line"],
+                    "", root_dir, call["file"], call["line"],
                 ))
 
-    resource_index.sort(key=lambda r: (r[7], r[0], r[1], r[2], r[8], r[9]))
+    resource_index.sort(key=lambda r: (r[7], r[2] != "root", r[2], r[0], r[1], r[8], r[9]))
     module_index.sort(key=lambda r: (r[9], r[0], r[10], r[11]))
     summary = []
     kinds = defaultdict(int)
@@ -992,9 +1024,14 @@ def main(argv=None):
     fan_in = sorted(((len(m.callers), m.dir) for m in modules.values() if m.callers), key=lambda x: (-x[0], x[1]))
     summary.append("largest fan-out (calls per dir): " + (", ".join(f"{d}={n}" for n, d in fan_out[:5]) or "none"))
     summary.append("largest fan-in (callers per dir): " + (", ".join(f"{d}={n}" for n, d in fan_in[:5]) or "none"))
-    dashed = sorted(p for p, k in file_rows if k == "skipped")
-    if dashed:
-        summary.append("UNREVIEWED (name starts with '-', not read): " + brief(dashed, "files.csv"))
+    by_reason = defaultdict(list)
+    for p, why in skipped:
+        by_reason[why].append(p)
+    for why, label in (("default", "skipped by default (hidden, vendored or build dirs)"),
+                       ("exclude", "skipped by --exclude"),
+                       ("dash", "UNREVIEWED (name starts with '-', not read)")):
+        if by_reason[why]:
+            summary.append(f"{label}: {len(by_reason[why])}: " + brief(by_reason[why], "files.csv"))
     orphans = sorted(m.dir for m in children if not m.addresses)
     if orphans:
         summary.append("children no root reaches (module_path blank): " + brief(orphans, "modules.csv"))
@@ -1008,7 +1045,8 @@ def main(argv=None):
 
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
-        write_csv(out, "files.csv", ["path", "kind"], sorted(file_rows))
+        write_csv(out, "files.csv", ["path", "kind"],
+                  sorted(file_rows + [(p, f"skipped:{why}") for p, why in skipped if why != "out"]))
         write_csv(out, "modules.csv", ["dir", "role", "role_basis", "role_confidence", "addresses", "callers",
                                        "backend", "required_version", "lock_file", "tf_files", "resources",
                                        "data_sources", "module_calls", "variables", "outputs", "locals",
@@ -1023,11 +1061,13 @@ def main(argv=None):
                                             "resolved_dir", "count_or_for_each", "file", "line"],
                   sorted(call_rows, key=lambda r: (r[0], r[1], r[8], r[9])))
         write_csv(out, "resource_index.csv", ["resource_type", "logical_name", "module_path", "provider",
-                                              "count_or_for_each", "lifecycle_rules", "dependencies_top"],
-                  [(r[1], r[2], r[0], r[3], r[4], r[5], r[6]) for r in resource_index])
+                                              "count_or_for_each", "lifecycle_rules", "dependencies_top", "root_module",
+                                              "file", "line"],
+                  resource_index)
         write_csv(out, "module_index.csv", ["module", "path", "source", "source_type", "version", "inputs",
-                                            "outputs", "resources_managed", "purpose"],
-                  [r[:9] for r in module_index])
+                                            "outputs", "resources_managed", "purpose", "root_module", "file",
+                                            "line"],
+                  module_index)
         write_csv(out, "errors.csv", ["file", "line", "message"], sorted(errors))
         names = ["files", "modules", "backends", "providers", "blocks", "module_calls", "resource_index",
                  "module_index", "errors"]
