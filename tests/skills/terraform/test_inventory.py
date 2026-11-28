@@ -65,7 +65,7 @@ class InventoryBasic(unittest.TestCase):
         self.assertIn("UNREVIEWED (name starts with '-', not read): 1: -evil/", s)
         self.assertIn("skipped by default (hidden, vendored, build or Go-ignored dirs): 5: "
                       ".claude/, _archive/, envs/prod/.terraform/, modules/testdata/, node_modules/", s)
-        self.assertIn("unparsed files: 0", s)
+        self.assertIn("unparsed or unreadable (UNREVIEWED): 0", s)
 
     def test_files_skip_terraform_dir_and_dash_paths(self):
         self.assertEqual(self.rows("files.csv"), [
@@ -120,9 +120,9 @@ class InventoryBasic(unittest.TestCase):
     def test_modules(self):
         self.assertEqual(self.rows("modules.csv")[1:], [
             ["envs/prod", "root", "declares backend s3", "EVIDENCE", "", "0", "s3", ">= 1.6.0", "true",
-             "3", "2", "1", "2", "3", "2", "0", "2", "1", "0", "0"],
+             "3", "true", "2", "1", "2", "3", "2", "0", "2", "1", "0", "0"],
             ["modules/network", "child", "local module source from envs/prod", "EVIDENCE", "module.network",
-             "1", "", "", "false", "1", "2", "0", "0", "2", "1", "2", "0", "0", "0", "0"],
+             "1", "", "", "false", "1", "true", "2", "0", "0", "2", "1", "2", "0", "0", "0", "0"],
         ])
 
     def test_backends_redact_secrets(self):
@@ -256,14 +256,17 @@ class InventoryEdgeCases(unittest.TestCase):
         out.mkdir()
         (out / "resource_index.csv").write_text("stale\n", encoding="utf-8")
         (out / "resource_index.part03.csv").write_text("stale\n", encoding="utf-8")
-        (out / "resource_index.part01.csv.bak").write_text("keep\n", encoding="utf-8")
+        for keep in ("resource_index.part01.csv.bak", "resource_index.part01.backup.csv",
+                     "resource_index.part-notes.csv"):
+            (out / keep).write_text("keep\n", encoding="utf-8")
         root = Path(tmp.name) / "repo"
         root.mkdir()
         (root / "main.tf").write_text(body, encoding="utf-8")
         res = run_script("terraform", "inventory.py", "--root", root, "--out", out)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(sorted(f.name for f in out.glob("resource_index*")), [
-            "resource_index.part01.csv", "resource_index.part01.csv.bak", "resource_index.part02.csv",
+            "resource_index.part-notes.csv", "resource_index.part01.backup.csv", "resource_index.part01.csv",
+            "resource_index.part01.csv.bak", "resource_index.part02.csv",
         ])
         p1 = read_csv(out / "resource_index.part01.csv")
         p2 = read_csv(out / "resource_index.part02.csv")
@@ -272,6 +275,99 @@ class InventoryEdgeCases(unittest.TestCase):
         self.assertEqual((p1[1][1], p2[1][1]), ("r000", "r500"))
         self.assertEqual(len(read_csv(out / "blocks.part02.csv")), 2)
         self.assertIn("resource_index.part01.csv, resource_index.part02.csv", res.stdout)
+
+    def test_backend_credentials_are_redacted(self):
+        secrets = ["encryption_key", "sse_customer_key", "conn_str", "http_auth", "token", "password", "secret",
+                   "access_key", "secret_key", "sas_token", "client_secret", "client_certificate_password",
+                   "private_key"]
+        plain = ["bucket", "key", "kms_encryption_key", "kms_key_id"]
+        body = "".join(f'    {k} = "v-{k}"\n' for k in secrets + plain)
+        res, out = self.inventory({"live/main.tf": 'terraform {\n  backend "s3" {\n' + body + "  }\n}\n"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        settings = dict(kv.split("=", 1) for kv in read_csv(out / "backends.csv")[1][4].split("; "))
+        for k in secrets:
+            with self.subTest(secret=k):
+                self.assertEqual(settings[k], "<redacted>")
+        for k in plain:
+            with self.subTest(plain=k):
+                self.assertEqual(settings[k], f"v-{k}")
+
+    def test_unicode_identifier_parses_and_bad_character_is_reported(self):
+        res, out = self.inventory({
+            "a/main.tf": 'locals {\n  app\u0662 = 1\n}\nresource "null_resource" "ok" {}\n',
+            "b/main.tf": 'resource "null_resource" "bad" {\n  x = \u0662\n}\n',
+        })
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(read_csv(out / "errors.csv")[1:], [
+            ["b/main.tf", "2", "unexpected character '\u0662' (U+0662)"],
+        ])
+        self.assertEqual([r[:3] for r in read_csv(out / "resource_index.csv")[1:]],
+                         [["null_resource", "ok", "root"]])
+
+    def test_required_providers_object_forms(self):
+        res, out = self.inventory({
+            "live/main.tf": (
+                'terraform {\n  required_providers {\n'
+                '    aws = { "source": "hashicorp/aws", version: "~> 5.0" }\n'
+                '    old = ">= 1.0"\n'
+                '    odd = { (local.k) = "x" }\n'
+                '  }\n}\n'
+            ),
+        })
+        self.assertEqual(res.returncode, 1, res.stderr)
+        rows = {r[2]: r[3:5] for r in read_csv(out / "providers.csv")[1:]}
+        self.assertEqual(rows, {"aws": ["hashicorp/aws", "~> 5.0"], "old": ["", ">= 1.0"], "odd": ["", ""]})
+        self.assertEqual(read_csv(out / "errors.csv")[1:], [
+            ["live/main.tf", "5", "UNREVIEWED: required_providers.odd uses a form this script does not parse; "
+                                  "read it by hand"],
+        ])
+
+    def test_incomplete_module_counts_are_blank(self):
+        res, out = self.inventory({
+            "live/main.tf": 'module "net" {\n  source = "../net"\n}\n',
+            "net/main.tf": 'resource "null_resource" "a" {}\noutput "o" {\n  value = 1\n}\n',
+            "net/broken.tf": 'resource "null_resource" "b" {\n',
+        })
+        self.assertEqual(res.returncode, 1, res.stderr)
+        mods = {r[0]: r for r in read_csv(out / "modules.csv")[1:]}
+        self.assertEqual(mods["net"][3], "INFERENCE")  # a backend may sit in the unparsed file
+        self.assertEqual(mods["net"][10:], ["false"] + [""] * 10)
+        self.assertEqual(read_csv(out / "module_index.csv")[1][5:8], ["0", "", ""])
+        self.assertIn("UNREVIEWED modules with unparsed files (counts blank): net", res.stdout)
+
+    def test_directory_symlink_is_reported_not_followed(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        (root / "real").mkdir(parents=True)
+        (root / "real" / "main.tf").write_text('resource "null_resource" "a" {}\n', encoding="utf-8")
+        try:
+            os.symlink(root / "real", root / "link", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create a directory symlink here: {exc}")
+        out = Path(tmp.name) / "out"
+        res = run_script("terraform", "inventory.py", "--root", root, "--out", out)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(["link/", "skipped:symlink"], read_csv(out / "files.csv"))
+        self.assertIn("UNREVIEWED directory symlinks (not followed): 1: link/", res.stdout)
+        self.assertEqual(len(read_csv(out / "resource_index.csv")), 2)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_unreadable_directory_is_reported(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "repo"
+        (root / "locked").mkdir(parents=True)
+        (root / "ok.tf").write_text('resource "null_resource" "a" {}\n', encoding="utf-8")
+        (root / "locked").chmod(0)
+        self.addCleanup((root / "locked").chmod, 0o755)
+        out = Path(tmp.name) / "out"
+        res = run_script("terraform", "inventory.py", "--root", root, "--out", out)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        errors = read_csv(out / "errors.csv")[1:]
+        self.assertEqual([e[0] for e in errors], ["locked/"])
+        self.assertTrue(errors[0][2].startswith("UNREVIEWED: unreadable directory"), errors)
 
     def test_cycle_is_reported(self):
         res, _ = self.inventory({
@@ -315,6 +411,21 @@ class InventoryInterface(unittest.TestCase):
         res = run_script("terraform", "inventory.py", "--root", FIXTURES / "basic", "--validate")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("fmt -check (terraform): 0 file(s) need formatting", res.stdout)
+
+    def test_validate_reads_only_discovered_files(self):
+        require_working_tool("terraform", "version")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "main.tf").write_text('resource "null_resource" "a" {}\n', encoding="utf-8")
+            (root / "ugly.tf").write_text('locals {\n  a   = 1\n}\n', encoding="utf-8")
+            for skipped in ("node_modules/pkg/bad.tf", "testdata/bad.tf", "excluded/bad.tf"):
+                f = root / skipped
+                f.parent.mkdir(parents=True)
+                f.write_text('resource "x" {\n', encoding="utf-8")  # unformattable syntax error
+            res = run_script("terraform", "inventory.py", "--root", root, "--validate", "--exclude", "excluded")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("fmt -check (terraform): 1 file(s) need formatting\n  ugly.tf", res.stdout)
+        self.assertNotIn("exited", res.stdout)
 
 
 if __name__ == "__main__":

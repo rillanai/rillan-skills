@@ -19,13 +19,16 @@ Writes a summary to stdout. With --out DIR it also writes these CSVs:
 
   files.csv         path,kind  (every file; kind tf, tf_json, tfvars,
                     tfvars_json, tftest, tfbackend, lock, tfstate, hcl, other,
-                    or skipped:<default|exclude|dash> for a skipped path)
+                    or skipped:<default|exclude|dash|symlink> for a skipped
+                    path)
   modules.csv       one row per module directory: role, role_basis,
                     role_confidence, module addresses, callers, backend,
-                    required_version, lock file, block counts
+                    required_version, lock file, parse_complete, block
+                    counts (blank when parse_complete is false: a file in
+                    the directory could not be read or parsed)
   backends.csv      dir,type,file,line,settings  (one row per backend/cloud
                     block, plus `none_declared` for roots without one;
-                    secret-looking settings are redacted)
+                    credential and key settings are redacted)
   providers.csv     dir,kind,name,source,constraint,alias,locked_version,file,line
                     kind: required (required_providers), config (provider
                     block), lock (.terraform.lock.hcl entry)
@@ -39,7 +42,9 @@ Writes a summary to stdout. With --out DIR it also writes these CSVs:
                       (`purpose` is left blank for the auditor; root_module
                       names the root the address is relative to, and
                       file,line locate the module block)
-  errors.csv        file,line,message  (files that could not be parsed)
+  errors.csv        file,line,message  (files that could not be read or
+                    parsed, unreadable directories, and blocks in a form the
+                    script does not parse; all UNREVIEWED)
   fmt_check.csv     path  (only with --validate: files `fmt -check` flags)
 
 A CSV with more than 500 rows is split into `<name>.partNN.csv` chunks
@@ -56,17 +61,20 @@ block declared in the same module directory.
 Discovery skips hidden directories (any name starting with `.`, which covers
 .git, .terraform and agent worktrees under .claude/), node_modules, vendor,
 target, dist, build and __pycache__, Go's ignored trees (testdata and names
-starting with `_`), every path matching an --exclude glob, and
-names starting with `-` (a name like that could be taken for a tool flag).
+starting with `_`), every path matching an --exclude glob, names starting
+with `-` (a name like that could be taken for a tool flag), and directory
+symlinks (not followed; reported as UNREVIEWED).
 Hidden files such as .terraform.lock.hcl are still read. Skipped paths are
 listed in files.csv and summarized on stdout.
 
---validate runs `terraform fmt -check -recursive <absolute --root>` (or `tofu`
-when terraform is absent). It is read-only and offline and writes nothing;
+--validate runs `terraform fmt -check` (or `tofu` when terraform is absent)
+on exactly the discovered .tf, .tfvars and .tftest.hcl files, one invocation
+per directory with absolute paths, so skipped paths are never read. It is
+read-only and offline and writes nothing;
 `terraform validate` (which needs init), init, plan and apply are never run.
 
-Exit codes: 0 success; 1 inventory written but some files could not be parsed
-or `fmt -check` flagged files; 2 usage error; 3 --validate given and neither
+Exit codes: 0 success; 1 inventory written but something is UNREVIEWED (see
+errors.csv) or `fmt -check` flagged files; 2 usage error; 3 --validate given and neither
 terraform nor tofu is on PATH.
 """
 
@@ -84,12 +92,24 @@ from pathlib import Path
 # Default discovery skips (AGENTS.md): hidden directories plus vendored and
 # build trees.
 SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
-IDENT_START = re.compile(r"[A-Za-z_]")
-IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+# HCL identifiers are Unicode ID_Start/ID_Continue plus `-`; \w approximates it.
+IDENT_START = re.compile(r"[^\W\d]")
+IDENT = re.compile(r"[^\W\d][\w-]*")
+ASCII_PUNCT = set("!%&*+-./:<=>?[]()^|,~@;'`\\$")
 NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
 HEREDOC = re.compile(r"<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n")
 OPERATORS = ("...", "==", "!=", "<=", ">=", "=>", "&&", "||", "::")
-SECRET_KEY = re.compile(r"(secret|password|token|access_key|sas|client_certificate|private_key|credentials)", re.I)
+# Backend settings whose value is a credential or key material: exact names
+# (encryption_key and sse_customer_key are raw keys; conn_str and http_auth
+# embed credentials), then name fragments. Non-secret settings such as S3
+# `key`, `kms_key_id` and GCS `kms_encryption_key` match neither.
+SECRET_NAMES = {
+    "access_key", "secret_key", "token", "password", "secret", "sas_token", "client_secret",
+    "client_certificate", "client_certificate_password", "private_key", "client_private_key",
+    "encryption_key", "sse_customer_key", "conn_str", "http_auth", "credentials", "access_token",
+    "session_token",
+}
+SECRET_FRAGMENT = re.compile(r"(password|secret|token|private_key|credentials$|sas_token)", re.I)
 EXACT_VERSION = re.compile(r"^\s*=?\s*v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\s*$")
 GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 REGISTRY_PART = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
@@ -207,10 +227,12 @@ def lex(text):
                 m = IDENT.match(text, i)
                 toks.append(Tok("IDENT", m.group(0), line, i, m.end()))
                 i = m.end()
-            elif c.isdigit():
+            elif "0" <= c <= "9":
                 m = NUMBER.match(text, i)
                 toks.append(Tok("NUMBER", m.group(0), line, i, m.end()))
                 i = m.end()
+            elif c not in ASCII_PUNCT:
+                raise ParseError(line, f"unexpected character {c!r} (U+{ord(c):04X})")
             else:
                 for op in OPERATORS:
                     if text.startswith(op, i):
@@ -408,21 +430,66 @@ def value(attr, text):
     return lit if lit is not None else raw(attr, text)
 
 
+def is_object(attr):
+    return attr is not None and bool(attr.toks) and attr.toks[0].kind == "OP" and attr.toks[0].value == "{"
+
+
 def object_items(attr):
-    """Shallow `{ key = value, ... }` parse; returns {key: token list} or None."""
-    if attr is None:
+    """Shallow parse of an object constructor `{ key = value, "key": value }`.
+
+    Keys may be identifiers or literal strings, separated from values by `=`
+    or `:`, and items by newlines or commas. Returns {key: Attr}, or None when
+    the value is not an object or uses a form this parser does not handle
+    (computed keys such as `(var.k) = ...`)."""
+    if not is_object(attr):
         return None
     ts = attr.toks
-    if not ts or ts[0].kind != "OP" or ts[0].value != "{":
+    if ts[-1].kind != "OP" or ts[-1].value != "}":
         return None
-    # Commas separate items like newlines do; inside nested values they are
-    # ignored either way because the value scanner only stops at depth 0.
-    body = [Tok("NL", ",", t.line, t.start, t.end) if t.kind == "OP" and t.value == "," else t for t in ts[1:]]
-    try:
-        items, _, _ = parse_body(body, 0, True)
-    except ParseError:
-        return None
-    return items
+    items = {}
+    i = 1
+    end = len(ts) - 1
+    while True:
+        while i < end and (ts[i].kind == "NL" or (ts[i].kind == "OP" and ts[i].value == ",")):
+            i += 1
+        if i >= end:
+            return items
+        t = ts[i]
+        if t.kind == "IDENT":
+            key = t.value
+            i += 1
+        elif t.kind == "STR_START" and t.value == '"':
+            j = i + 1
+            parts = []
+            while j < end and ts[j].kind == "STR_LIT":
+                parts.append(ts[j].value)
+                j += 1
+            if j >= end or ts[j].kind != "STR_END":
+                return None
+            key = "".join(parts)
+            i = j + 1
+        else:
+            return None
+        if i >= end or ts[i].kind != "OP" or ts[i].value not in ("=", ":"):
+            return None
+        i += 1
+        first = i
+        depth = []
+        while i < end:
+            k = ts[i]
+            sym = k.kind if k.kind != "OP" else k.value
+            if not depth and (k.kind == "NL" or sym == ","):
+                break
+            if sym in OPENERS:
+                depth.append(OPENERS[sym])
+            elif sym in CLOSERS:
+                if not depth or depth[-1] != sym:
+                    return None
+                depth.pop()
+            i += 1
+        if depth or first == i:
+            return None
+        items[key] = Attr(key, ts[first:i], t.line)
 
 
 def traversals(toks):
@@ -514,14 +581,24 @@ def walk(root, skip, excludes):
 
     Skipped, as (path, reason): hidden directories and SKIP_DIRS (`default`),
     paths matching an --exclude glob relative to root (`exclude`), the --out
-    directory (`out`), and names starting with `-` (`dash`; a name like that
-    could be taken for a tool flag)."""
-    out, skipped = [], []
+    directory (`out`), names starting with `-` (`dash`; a name like that
+    could be taken for a tool flag), and directory symlinks (`symlink`; they
+    are not followed). Directories that cannot be listed are returned as
+    (path, message) errors."""
+    out, skipped, errors = [], [], []
 
     def excluded(r):
         return any(fnmatch.fnmatchcase(r, g) for g in excludes)
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    def onerror(exc):
+        where = Path(exc.filename) if exc.filename else root
+        try:
+            r = rel(where, root)
+        except ValueError:
+            r = str(where)
+        errors.append((r if r.endswith("/") else r + "/", f"UNREVIEWED: unreadable directory: {exc.strerror or exc}"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         d = Path(dirpath)
         keep = []
         for x in sorted(dirnames):
@@ -534,6 +611,8 @@ def walk(root, skip, excludes):
                 skipped.append((r + "/", "exclude"))
             elif x.startswith("-"):
                 skipped.append((r + "/", "dash"))
+            elif (d / x).is_symlink():
+                skipped.append((r + "/", "symlink"))
             else:
                 keep.append(x)
         dirnames[:] = keep
@@ -545,7 +624,7 @@ def walk(root, skip, excludes):
                 skipped.append((r, "dash"))
             else:
                 out.append(d / f)
-    return sorted(out, key=lambda p: rel(p, root)), sorted(skipped)
+    return sorted(out, key=lambda p: rel(p, root)), sorted(skipped), sorted(errors)
 
 
 class Module:
@@ -568,12 +647,18 @@ class Module:
         self.confidence = ""
         self.addresses = []
         self.reach = set()  # (root dir, module address)
+        self.notes = []  # (file, line, message): block-level UNREVIEWED notes
+        self.complete = True  # every .tf file in the directory was read and parsed
+
+
+def is_secret(name):
+    return name.lower() in SECRET_NAMES or bool(SECRET_FRAGMENT.search(name))
 
 
 def settings_of(block, text, prefix=""):
     out = []
     for k in sorted(block.attrs):
-        v = "<redacted>" if SECRET_KEY.search(k) else value(block.attrs[k], text)
+        v = "<redacted>" if is_secret(k) else value(block.attrs[k], text)
         out.append(f"{prefix}{k}={v}")
     for sub in block.blocks:
         out.extend(settings_of(sub, text, f"{prefix}{sub.type}."))
@@ -683,12 +768,16 @@ def inventory_file(mod, fpath, frel, text):
                 for pname in sorted(rp.attrs):
                     a = rp.attrs[pname]
                     obj = object_items(a)
+                    src, ver, aliases = "", "", ""
                     if obj is not None:
                         src = value(obj.get("source"), text) if "source" in obj else ""
                         ver = value(obj.get("version"), text) if "version" in obj else ""
                         aliases = raw(obj.get("configuration_aliases"), text) if "configuration_aliases" in obj else ""
+                    elif not is_object(a) and literal(a) is not None:
+                        ver = literal(a)  # legacy `name = "constraint"` form
                     else:
-                        src, ver, aliases = "", value(a, text), ""
+                        mod.notes.append((frel, str(a.line), f"UNREVIEWED: required_providers.{pname} uses a form "
+                                          "this script does not parse; read it by hand"))
                     mod.required.append((pname, src, ver, aliases, frel, a.line))
                     names.append(pname)
             if names:
@@ -708,10 +797,10 @@ def inventory_lock(mod, frel, text):
 
 
 def build(root, skip, excludes):
-    files, skipped = walk(root, skip, excludes)
+    files, skipped, walk_errors = walk(root, skip, excludes)
     file_rows = []
     modules = {}
-    errors = []
+    errors = [(path, "", msg) for path, msg in walk_errors]
     locks = defaultdict(list)  # dir -> [(file, text)]; applied once modules are known
     for p in files:
         frel = rel(p, root)
@@ -721,14 +810,17 @@ def build(root, skip, excludes):
             continue
         d = rel(p.parent, root)
         if kind == "tf_json":
-            errors.append((frel, "", "JSON configuration syntax is not inventoried; review by hand"))
+            errors.append((frel, "", "UNREVIEWED: JSON configuration syntax is not inventoried; review by hand"))
+            modules.setdefault(d, Module(d)).complete = False
             continue
         try:
             text = p.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as e:
-            errors.append((frel, "", f"unreadable: {e}"))
+            errors.append((frel, "", f"UNREVIEWED: unreadable: {e}"))
             if kind == "tf":
-                modules.setdefault(d, Module(d)).tf_files += 1
+                mod = modules.setdefault(d, Module(d))
+                mod.tf_files += 1
+                mod.complete = False
             continue
         if kind == "lock":
             locks[d].append((frel, text))
@@ -739,6 +831,9 @@ def build(root, skip, excludes):
             inventory_file(mod, p, frel, text)
         except ParseError as e:
             errors.append((frel, str(e.line), e.message))
+            mod.complete = False
+    for mod in modules.values():
+        errors.extend(mod.notes)
     for d, items in sorted(locks.items()):
         if d not in modules:
             continue
@@ -810,6 +905,10 @@ def classify(modules, edges):
         else:
             mod.role, mod.confidence = "root", "INFERENCE"
             mod.basis = "no backend/cloud block and no local module call in the checkout"
+        if not mod.complete:
+            # A backend block or module call may sit in a file that did not parse.
+            mod.confidence = "INFERENCE"
+            mod.basis += "; some files not parsed (UNREVIEWED)"
 
     def visit(top, d, addr, path):
         for name, callee in sorted(edges.get(d, [])):
@@ -847,34 +946,43 @@ def deps_of(mod, toks):
     return sorted(out)
 
 
-def run_fmt(root):
-    tool = shutil.which("terraform") or shutil.which("tofu")
-    if tool is None:
-        return None, None, False
-    # The target is passed as an absolute resolved path so it can never be
-    # read as a flag; fmt prints flagged files under that path.
-    res = subprocess.run([tool, "fmt", "-check", "-recursive", "-no-color", str(root)], cwd=str(root),
-                         capture_output=True, text=True)
-    paths = set()
-    for ln in res.stdout.splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        p = Path(ln)
-        try:
-            r = (p if p.is_absolute() else root / p).resolve().relative_to(root).as_posix()
-        except ValueError:
-            r = ln.replace("\\", "/")
-        parts = r.split("/")
-        if ".terraform" in parts or any(x.startswith("-") for x in parts):
-            continue
-        paths.add(r)
-    paths = sorted(paths)
-    note = Path(tool).name
-    failed = res.returncode != 0 and not paths
-    if failed or res.stderr.strip():
-        note += f" exited {res.returncode}: " + " ".join(res.stderr.split())[:300]
-    return paths, note, failed
+FMT_KINDS = ("tf", "tfvars", "tftest")
+
+
+def find_fmt_tool():
+    return shutil.which("terraform") or shutil.which("tofu")
+
+
+def run_fmt(tool, root, file_rows):
+    """`fmt -check` on exactly the discovered .tf/.tfvars/.tftest.hcl files.
+
+    One invocation per directory, each file passed as an absolute resolved
+    path (no -recursive), so excluded and skipped paths are never read.
+    Returns (flagged relative paths, note, failed)."""
+    by_dir = defaultdict(list)
+    for frel, kind in file_rows:
+        if kind in FMT_KINDS and not frel.endswith(".tftest.json"):
+            by_dir[frel.rsplit("/", 1)[0] if "/" in frel else "."].append(frel)
+    paths, problems = set(), []
+    for d in sorted(by_dir):
+        targets = [str((root / f).resolve()) for f in sorted(by_dir[d])]
+        res = subprocess.run([tool, "fmt", "-check", "-no-color", *targets], cwd=str(root),
+                             capture_output=True, text=True)
+        flagged = 0
+        for ln in res.stdout.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            q = Path(ln)
+            try:
+                paths.add((q if q.is_absolute() else root / q).resolve().relative_to(root).as_posix())
+            except ValueError:
+                paths.add(ln.replace("\\", "/"))
+            flagged += 1
+        if (res.returncode != 0 and not flagged) or res.stderr.strip():
+            problems.append(f"{d}: exited {res.returncode}: " + " ".join(res.stderr.split())[:200])
+    note = Path(tool).name + (" (" + "; ".join(problems) + ")" if problems else "")
+    return sorted(paths), note, bool(problems)
 
 
 def brief(items, where, limit=10):
@@ -889,7 +997,7 @@ MAX_ROWS = 500  # AGENTS.md / audit.md artifact row limit
 def clear_csv(out, name):
     """Remove this script's own `name` output and its `.partNN` chunks."""
     stem = name[: -len(".csv")]
-    part = re.compile(re.escape(stem) + r"\.part\d{2,}\.csv")
+    part = re.compile(r"^" + re.escape(stem) + r"\.part\d+\.csv$")
     for f in out.iterdir():
         if f.is_file() and (f.name == name or part.fullmatch(f.name)):
             f.unlink()
@@ -942,15 +1050,18 @@ def main(argv=None):
             ap.error(f"--out {args.out!r} exists and is not a directory")
         skip.add(out)
 
-    fmt_paths, fmt_note, fmt_failed = None, None, False
+    fmt_tool = None
     if args.validate:
-        fmt_paths, fmt_note, fmt_failed = run_fmt(root)
-        if fmt_paths is None:
+        fmt_tool = find_fmt_tool()
+        if fmt_tool is None:
             print("error: --validate needs terraform or tofu on PATH; neither was found", file=sys.stderr)
             return 3
 
     excludes = [g.replace("\\", "/").strip("/") for g in args.exclude]
     file_rows, modules, errors, skipped = build(root, skip, excludes)
+    fmt_paths, fmt_note, fmt_failed = None, None, False
+    if fmt_tool is not None:
+        fmt_paths, fmt_note, fmt_failed = run_fmt(fmt_tool, root, file_rows)
     edges = resolve_calls(modules, root)
     cycles = find_cycles(modules, edges)
     classify(modules, edges)
@@ -962,10 +1073,13 @@ def main(argv=None):
     for d in sorted(modules):
         m = modules[d]
         c = m.counts
+        counts = [c[k] for k in ("resource", "data", "module", "variable", "output", "local_values", "provider",
+                                  "moved", "import", "removed")]
+        if not m.complete:
+            counts = [""] * len(counts)  # unknown: some files were not parsed
         module_rows.append((d, m.role, m.basis, m.confidence, ";".join(m.addresses), len(m.callers),
                             ";".join(sorted(b[0] for b in m.backends)), ";".join(m.required_version),
-                            flag(m.lock_file), m.tf_files, c["resource"], c["data"], c["module"], c["variable"],
-                            c["output"], c["local_values"], c["provider"], c["moved"], c["import"], c["removed"]))
+                            flag(m.lock_file), m.tf_files, flag(m.complete), *counts))
         for b in m.backends:
             backend_rows.append((d, *b))
         if m.role == "root" and not m.backends:
@@ -1002,8 +1116,8 @@ def main(argv=None):
                 module_index.append((
                     addr, call["resolved"], call["source"], call["source_type"],
                     "" if call["source_type"] == "local" else call["version"], call["inputs"],
-                    callee.counts["output"] if callee else "",
-                    callee.counts["resource"] + callee.counts["data"] if callee else "",
+                    callee.counts["output"] if callee and callee.complete else "",
+                    callee.counts["resource"] + callee.counts["data"] if callee and callee.complete else "",
                     "", root_dir, call["file"], call["line"],
                 ))
 
@@ -1059,11 +1173,18 @@ def main(argv=None):
                        ("dash", "UNREVIEWED (name starts with '-', not read)")):
         if by_reason[why]:
             summary.append(f"{label}: {len(by_reason[why])}: " + brief(by_reason[why], "files.csv"))
+    partial = sorted(m.dir for m in modules.values() if not m.complete)
+    if partial:
+        summary.append("UNREVIEWED modules with unparsed files (counts blank): " + brief(partial, "modules.csv"))
+    symlinks = by_reason["symlink"]
+    if symlinks:
+        summary.append(f"UNREVIEWED directory symlinks (not followed): {len(symlinks)}: "
+                       + brief(symlinks, "files.csv"))
     orphans = sorted(m.dir for m in children if not m.addresses)
     if orphans:
         summary.append("children no root reaches (module_path blank): " + brief(orphans, "modules.csv"))
     err_lines = [f"{f}:{ln} {msg}" if ln else f"{f} {msg}" for f, ln, msg in sorted(errors)]
-    summary.append(f"unparsed files: {len(errors)}" + "".join(f"\n  {e}" for e in err_lines[:20])
+    summary.append(f"unparsed or unreadable (UNREVIEWED): {len(errors)}" + "".join(f"\n  {e}" for e in err_lines[:20])
                    + (f"\n  ... (+{len(err_lines) - 20} more; see errors.csv)" if len(err_lines) > 20 else ""))
     if fmt_paths is not None:
         summary.append(f"fmt -check ({fmt_note}): {len(fmt_paths)} file(s) need formatting"
@@ -1076,7 +1197,7 @@ def main(argv=None):
         written += write_csv(out, "files.csv", ["path", "kind"],
                   sorted(file_rows + [(p, f"skipped:{why}") for p, why in skipped if why != "out"]))
         written += write_csv(out, "modules.csv", ["dir", "role", "role_basis", "role_confidence", "addresses", "callers",
-                                       "backend", "required_version", "lock_file", "tf_files", "resources",
+                                       "backend", "required_version", "lock_file", "tf_files", "parse_complete", "resources",
                                        "data_sources", "module_calls", "variables", "outputs", "locals",
                                        "provider_configs", "moved", "import", "removed"], module_rows)
         written += write_csv(out, "backends.csv", ["dir", "type", "file", "line", "settings"], sorted(backend_rows))
