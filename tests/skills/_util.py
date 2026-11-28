@@ -66,3 +66,16 @@ def require_tools(*tools):
     missing = [t for t in tools if shutil.which(t) is None]
     if missing:
         raise unittest.SkipTest("tool(s) not on PATH: " + ", ".join(missing))
+
+
+def require_working_tool(*argv, timeout=60):
+    """Skip the calling test unless argv (e.g. ("deadcode", "-h") or
+    ("cargo", "clippy", "--version")) is on PATH and exits 0. Catches stale or
+    mismatched binaries that require_tools would accept."""
+    require_tools(argv[0])
+    try:
+        res = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise unittest.SkipTest(f"{argv[0]} cannot run: {exc}")
+    if res.returncode != 0:
+        raise unittest.SkipTest(f"{' '.join(argv)} exited {res.returncode}: {res.stderr.strip()[:200]}")
