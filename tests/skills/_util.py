@@ -42,6 +42,25 @@ def run_script(pack: str, name: str, *args, cwd=None, timeout=300):
     )
 
 
+def load_script(pack: str, name: str):
+    """Import a bundled script as a module, for unit-testing its functions.
+
+    Bytecode writing is turned off while importing so no __pycache__ lands
+    inside skills/<pack>/scripts/."""
+    import importlib.util
+
+    path = script_path(pack, name)
+    spec = importlib.util.spec_from_file_location(f"skill_{pack}_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
 def require_tools(*tools):
     """Skip the calling test unless every named executable is on PATH."""
     missing = [t for t in tools if shutil.which(t) is None]
