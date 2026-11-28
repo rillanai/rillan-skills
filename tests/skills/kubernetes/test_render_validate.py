@@ -160,12 +160,13 @@ class Parsing(unittest.TestCase):
         )
 
     def test_kustomization_lists(self):
-        refs, kind, flow = rv.parse_kustomization(
+        refs, kind, flow, unparsed = rv.parse_kustomization(
             "resources:\n- a.yaml  # comment\n  - \"../base\"\ncomponents: [../c]\nkind: Kustomization\n"
         )
         self.assertEqual(refs["resources"], ["a.yaml", "../base"])
         self.assertEqual(refs["components"], ["../c"])
         self.assertTrue(flow)
+        self.assertEqual(unparsed, [])
         self.assertEqual(kind, "Kustomization")
 
     def test_sanitize(self):
@@ -275,6 +276,168 @@ class Validate(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(doc["validator"], "kubeconform")
         self.assertEqual(by_path(doc)["."]["validation"]["status"], "pass")
+
+
+@contextlib.contextmanager
+def stub_renderer():
+    """Replace the renderer with a recorder; yields the list of rendered directories."""
+    calls = []
+
+    def fake_render(cmd, directory, timeout):
+        calls.append(Path(directory).name)
+        return True, "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n", ""
+
+    saved = rv.render, rv.find_renderer
+    rv.render = fake_render
+    rv.find_renderer = lambda choice: ("fake", ["fake-kustomize", "build"])
+    try:
+        yield calls
+    finally:
+        rv.render, rv.find_renderer = saved
+
+
+def write_tree(tmp, files):
+    for rel, text in files.items():
+        path = Path(tmp) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def run_main(*args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = rv.main([str(a) for a in args])
+    return code, buf.getvalue()
+
+
+class RemoteFailsClosed(unittest.TestCase):
+    """Regression tests: a target renders without --allow-remote only when proven local."""
+
+    REMOTE = "https://github.com/example/repo//deploy?ref=v1"
+
+    def statuses(self, root, *extra):
+        with stub_renderer() as calls:
+            code, out = run_main("--root", root, "--json", "--skip-validation", *extra)
+        doc = json.loads(out)
+        return code, {t["path"]: t for t in doc["targets"]}, calls
+
+    def test_multiline_flow_list_is_parsed(self):
+        refs, _, flow, unparsed = rv.parse_kustomization(
+            f"resources: [\n  ../base,  # base\n  \"{self.REMOTE}\",\n]\n"
+        )
+        self.assertTrue(flow)
+        self.assertEqual(unparsed, [])
+        self.assertEqual(refs["resources"], ["../base", self.REMOTE])
+
+    def test_unreadable_list_forms_are_unparsed(self):
+        for text in (
+            "resources: [\n  {path: x}\n]\n",
+            "resources: *shared\n",
+            "resources:\n  - |\n    ../base\n",
+            "resources:\n  - ../a\n    ../continued\n",
+            "{resources: [../base]}\n",
+            "resources: [../a,\n",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(rv.parse_kustomization(text)[3], text)
+
+    def test_multiline_remote_and_unparsed_targets_never_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {
+                "flowremote/kustomization.yaml": f"resources: [\n  \"{self.REMOTE}\"\n]\n",
+                "weird/kustomization.yaml": "resources:\n  - *alias\n",
+                "local/kustomization.yaml": "resources: [\n  cm.yaml\n]\n",
+                "local/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n",
+            })
+            code, t, calls = self.statuses(tmp)
+        self.assertEqual(calls, ["local"])
+        self.assertEqual(code, 0)
+        self.assertEqual(t["flowremote"]["render"]["status"], "skipped-remote")
+        self.assertIn("remote reference", t["flowremote"]["render"]["error"])
+        self.assertEqual(t["weird"]["render"]["status"], "skipped-remote")
+        self.assertIn("unparsed", t["weird"]["render"]["error"])
+
+    def test_dependencies_outside_root_or_excluded_are_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {
+                "base/kustomization.yaml": f"resources:\n- {self.REMOTE}\n",
+                "overlays/prod/kustomization.yaml": "resources:\n- ../../base\n",
+                "overlays/dev/kustomization.yaml": "resources:\n- ../../_shared\n",
+                "_shared/kustomization.yaml": "resources:\n- ../base\n",
+                "overlays/broken/kustomization.yaml": "resources:\n- ../../unreadable\n",
+                "unreadable/kustomization.yaml/placeholder": "",  # a directory: reading it fails
+            })
+            # --root below the base: the base is outside discovery.
+            code, t, calls = self.statuses(Path(tmp) / "overlays" / "prod")
+            self.assertEqual(calls, [])
+            self.assertEqual(t["."]["render"]["status"], "skipped-remote")
+            self.assertIn("via ../../base", t["."]["render"]["error"])
+            # Excluded base, and a chain through a skipped `_` directory.
+            code, t, calls = self.statuses(tmp, "--exclude", "base")
+        self.assertEqual(calls, [])
+        self.assertEqual(t["overlays/prod"]["render"]["status"], "skipped-remote")
+        self.assertEqual(t["overlays/dev"]["render"]["status"], "skipped-remote")
+        self.assertIn("via _shared", t["overlays/dev"]["render"]["error"])
+        self.assertEqual(t["overlays/broken"]["render"]["status"], "skipped-remote")
+        self.assertIn("cannot read unreadable", t["overlays/broken"]["render"]["error"])
+
+    def test_missing_host_like_path_is_possibly_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {"a/kustomization.yaml": "resources:\n- example.com/org/repo\n- missing.yaml\n"})
+            _, t, calls = self.statuses(tmp)
+        self.assertEqual(calls, [])
+        self.assertIn("possible remote reference example.com/org/repo", t["a"]["render"]["error"])
+
+
+class OutputNames(unittest.TestCase):
+    def test_names_never_collide(self):
+        names = rv.output_names([".", "root", "a/b", "a__b", "x", "Dup", "dup"])
+        self.assertEqual(names["x"], "x.yaml")
+        self.assertEqual(len({n.casefold() for n in names.values()}), 7)
+        for p in (".", "root", "a/b", "a__b", "Dup", "dup"):
+            self.assertRegex(names[p], r"-[0-9a-f]{8}\.yaml$")
+
+    def test_out_writes_one_file_per_target(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
+            for d in (".", "root", "a/b", "a__b"):
+                write_tree(tmp, {f"{d}/kustomization.yaml": "resources: []\n"})
+            with stub_renderer():
+                code, raw = run_main("--root", tmp, "--json", "--skip-validation", "--out", out)
+            doc = json.loads(raw)
+            files = sorted(os.listdir(out))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(sorted(t["output_file"] for t in doc["targets"]), files)
+
+
+class TraversalErrors(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_unreadable_directory_is_reported_and_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {"ok/kustomization.yaml": "resources: []\n", "locked/x/kustomization.yaml": "resources: []\n"})
+            locked = Path(tmp) / "locked"
+            locked.chmod(0)
+            try:
+                code, raw = run_main("--root", tmp, "--json", "--list")
+            finally:
+                locked.chmod(0o755)
+        doc = json.loads(raw)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(s["path"] == "locked" and s["reason"].startswith("UNREVIEWED/INACCESSIBLE")
+                            for s in doc["skipped_paths"]), doc["skipped_paths"])
+
+    def test_directory_symlink_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {"real/kustomization.yaml": "resources: []\n"})
+            try:
+                os.symlink(Path(tmp) / "real", Path(tmp) / "link", target_is_directory=True)
+            except (OSError, NotImplementedError) as e:
+                self.skipTest(f"cannot create symlinks here: {e}")
+            skipped = []
+            targets = rv.discover(tmp, skipped=skipped)
+        self.assertEqual([t.path for t in targets], ["real"])
+        self.assertEqual(skipped, [("link", "symlink")])
 
 
 if __name__ == "__main__":
