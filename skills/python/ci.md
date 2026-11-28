@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Python CI Mode
 
 ## Purpose
@@ -15,12 +15,12 @@ This skill is the Python-specific CI layer. Pair it with `cicd/core.md` for plat
 - Keep project-specific toolchain preferences (uv vs. poetry vs. pip, ruff vs. black+isort, mypy vs. pyright, tox vs. nox) in the invoking prompt.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read `pyproject.toml`, `uv.lock` / `poetry.lock` / `requirements*.txt`, `tox.ini` / `noxfile.py`, and existing CI workflows before proposing changes. Python CI typically wraps project-defined tasks.
 - Run jobs locally first: `uv run pytest`, `nox -s tests`, `tox`. A CI change that is never executed locally is a CI change that will fail on the runner.
 - Use `actionlint`/`az pipelines validate` for the workflow, and run each job's tool directly to verify.
-- Issue independent tool calls (reading multiple config files, checking lockfiles, verifying tool versions) in parallel.
+- Issue independent tool calls (reading multiple config files, checking lockfiles, verifying tool versions) in parallel when your host supports it; otherwise run them sequentially.
 
 ## Opinionated Default Toolchain
 This is the default toolchain for a modern Python project. Substitute only when the project has a clear reason.
