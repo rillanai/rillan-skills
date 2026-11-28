@@ -1,0 +1,11 @@
+row_type,group,version,kind,name,file,line,detail,basis
+cel_rule,cache.example.com,v1alpha1,,MemcachedSpec,api/v1alpha1/memcached_types.go,8,"rule=""self.size <= 5"",message=""size is at most 5""",exact
+conditions,cache.example.com,v1alpha1,Memcached,MemcachedStatus.Conditions,api/v1alpha1/memcached_types.go,21,type=[]metav1.Condition,exact
+conversion,cache.example.com,v1alpha1,Memcached,Memcached,api/v1alpha1/memcached_types.go,47,role=hub;method=Hub,exact
+crd_conversion,,,,memcacheds.cache.example.com,config/crd/patches/webhook_in_memcacheds.yaml,2,strategy=Webhook;service_path=/convert,exact
+crd_version,cache.example.com,v1alpha1,Memcached,memcacheds.cache.example.com,config/crd/bases/cache.example.com_memcacheds.yaml,2,served=true;storage=true;scope=Namespaced;subresources=status;cel_rules=1,exact
+default,cache.example.com,v1alpha1,,MemcachedSpec.Size,api/v1alpha1/memcached_types.go,12,3,exact
+group_version,cache.example.com,v1alpha1,,example.com/memcached/api/v1alpha1,api/v1alpha1/groupversion_info.go,3,,exact
+status,cache.example.com,v1alpha1,Memcached,MemcachedStatus,api/v1alpha1/memcached_types.go,34,subresource=yes,exact
+type,cache.example.com,v1alpha1,Memcached,Memcached,api/v1alpha1/memcached_types.go,29,storageversion_marker=yes;subresources=status;scope=Namespaced;printcolumns=0,exact
+validation,cache.example.com,v1alpha1,,MemcachedSpec.Size,api/v1alpha1/memcached_types.go,11,Minimum=1,exact
