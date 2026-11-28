@@ -169,31 +169,6 @@ func (m *Manifest) recordsAt(rel string) bool {
 	return false
 }
 
-// changeKind classifies an install relative to a previously recorded version.
-type changeKind int
-
-const (
-	changeFresh   changeKind = iota // nothing recorded before
-	changeSame                      // recorded == bundled
-	changeUpgrade                   // recorded < bundled
-	changeDown                      // recorded > bundled
-)
-
-// classify compares a recorded version against the bundled one.
-func classify(recorded, bundled string) changeKind {
-	if recorded == "" {
-		return changeFresh
-	}
-	switch compareSemver(bundled, recorded) {
-	case 0:
-		return changeSame
-	case 1:
-		return changeUpgrade
-	default:
-		return changeDown
-	}
-}
-
 // compareSemver compares dotted numeric versions ("X.Y.Z"). Non-numeric or
 // unparsable fields sort as 0. Returns -1, 0, or 1.
 func compareSemver(a, b string) int {

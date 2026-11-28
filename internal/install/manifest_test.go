@@ -62,29 +62,10 @@ func TestLoadManifestMissingIsEmpty(t *testing.T) {
 	}
 }
 
-func TestClassifyMatrix(t *testing.T) {
-	cases := []struct {
-		recorded, bundled string
-		want              changeKind
-	}{
-		{"", "3.0.0", changeFresh},
-		{"3.0.0", "3.0.0", changeSame},
-		{"3.0.0", "3.1.0", changeUpgrade},
-		{"3.0.0", "2.9.0", changeDown},
-		{"3.0.0", "3.0.1", changeUpgrade},
-		{"3.10.0", "3.9.0", changeDown}, // numeric, not lexical
-	}
-	for _, c := range cases {
-		if got := classify(c.recorded, c.bundled); got != c.want {
-			t.Errorf("classify(%q,%q)=%v want %v", c.recorded, c.bundled, got, c.want)
-		}
-	}
-}
-
 func TestInstallWritesManifest(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Run(versionedFixture("3.0.0"), Options{
-		Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"},
+		Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}, Version: "1.4.0",
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -92,47 +73,58 @@ func TestInstallWritesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
-	if v := m.Recorded("claude", "go"); v != "3.0.0" {
-		t.Fatalf("manifest version = %q, want 3.0.0", v)
+	// The manifest records the release that installed the pack.
+	if v := m.Recorded("claude", "go"); v != "1.4.0" {
+		t.Fatalf("manifest version = %q, want 1.4.0", v)
 	}
 	idx := m.find("claude", "go")
 	files := m.Entries[idx].Files
-	if len(files) != 2 {
-		t.Errorf("want 2 recorded files, got %v", files)
+	// SKILL.md, dev.md and the lock file.
+	if len(files) != 3 || !contains(files, ".claude/skills/go/"+LockFile) {
+		t.Errorf("want 3 recorded files including the lock, got %v", files)
 	}
 }
 
 func TestInstallUpgradeDecision(t *testing.T) {
 	dir := t.TempDir()
-	opts := Options{Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}}
+	opts := Options{Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}, Version: "1.0.0"}
 
 	// Fresh install.
-	if n, err := Run(versionedFixture("3.0.0"), opts); err != nil || n != 1 {
+	if n, err := Run(versionedFixture("a"), opts); err != nil || n != 1 {
 		t.Fatalf("fresh: n=%d err=%v", n, err)
 	}
-	// Equal version → skip.
-	if n, err := Run(versionedFixture("3.0.0"), opts); err != nil || n != 0 {
+	// Same release, same content → skip.
+	if n, err := Run(versionedFixture("a"), opts); err != nil || n != 0 {
 		t.Fatalf("equal: n=%d err=%v want 0", n, err)
 	}
-	// Newer bundled → upgrade, with an "upgraded" status line.
+	// A newer release with changed content → update, naming both releases.
 	var logs []string
 	up := opts
+	up.Version = "1.1.0"
 	up.Logger = func(format string, a ...any) { logs = append(logs, fmtLine(format, a...)) }
-	if n, err := Run(versionedFixture("3.1.0"), up); err != nil || n != 1 {
+	if n, err := Run(versionedFixture("b"), up); err != nil || n != 1 {
 		t.Fatalf("upgrade: n=%d err=%v want 1", n, err)
 	}
-	var sawUpgrade bool
-	for _, l := range logs {
-		if strings.Contains(l, "upgraded 3.0.0->3.1.0") {
-			sawUpgrade = true
-		}
+	if !strings.Contains(strings.Join(logs, "\n"), "updated 1.0.0 -> 1.1.0") {
+		t.Errorf("want an 'updated 1.0.0 -> 1.1.0' status, got %v", logs)
 	}
-	if !sawUpgrade {
-		t.Errorf("want an 'upgraded 3.0.0->3.1.0' status, got %v", logs)
+	if v := mustManifest(t, dir).Recorded("claude", "go"); v != "1.1.0" {
+		t.Errorf("manifest after upgrade = %q, want 1.1.0", v)
 	}
-	m, _ := LoadManifest(dir)
-	if v := m.Recorded("claude", "go"); v != "3.1.0" {
-		t.Errorf("manifest after upgrade = %q, want 3.1.0", v)
+
+	// A newer release whose content for this pack is unchanged rewrites only
+	// the lock: nothing counts as written, but the release is recorded.
+	same := opts
+	same.Version = "1.2.0"
+	if n, err := Run(versionedFixture("b"), same); err != nil || n != 0 {
+		t.Fatalf("unchanged content: n=%d err=%v want 0", n, err)
+	}
+	if v := mustManifest(t, dir).Recorded("claude", "go"); v != "1.2.0" {
+		t.Errorf("manifest after a content-unchanged release = %q, want 1.2.0", v)
+	}
+	l, err := readLock(filepath.Join(dir, ".claude", "skills", "go"), "go")
+	if err != nil || l == nil || l.Spec.Version != "1.2.0" {
+		t.Errorf("lock after a content-unchanged release: %+v %v", l, err)
 	}
 }
 
@@ -251,17 +243,18 @@ func TestLoadManifestRejectsUnknownSchema(t *testing.T) {
 
 func TestInstallDowngradeSkippedWithoutForce(t *testing.T) {
 	dir := t.TempDir()
-	opts := Options{Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}}
+	opts := Options{Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}, Version: "3.5.0"}
 
-	// Install a newer version first.
-	if _, err := Run(versionedFixture("3.5.0"), opts); err != nil {
+	// Install from a newer release first.
+	if _, err := Run(versionedFixture("new"), opts); err != nil {
 		t.Fatalf("install newer: %v", err)
 	}
-	// A bundle with an older version must be skipped by default.
+	// An older release with different content must be skipped by default.
 	var logs []string
 	down := opts
+	down.Version = "3.0.0"
 	down.Logger = func(format string, a ...any) { logs = append(logs, fmtLine(format, a...)) }
-	n, err := Run(versionedFixture("3.0.0"), down)
+	n, err := Run(versionedFixture("old"), down)
 	if err != nil {
 		t.Fatalf("downgrade run: %v", err)
 	}
@@ -270,7 +263,7 @@ func TestInstallDowngradeSkippedWithoutForce(t *testing.T) {
 	}
 	var warned bool
 	for _, l := range logs {
-		if strings.Contains(l, "newer than bundled") {
+		if strings.Contains(l, "installed by newer rillan-skills") {
 			warned = true
 		}
 	}
@@ -282,9 +275,9 @@ func TestInstallDowngradeSkippedWithoutForce(t *testing.T) {
 	}
 
 	// With --force the downgrade is applied.
-	forced := opts
+	forced := down
 	forced.Force = true
-	if n, err := Run(versionedFixture("3.0.0"), forced); err != nil || n != 1 {
+	if n, err := Run(versionedFixture("old"), forced); err != nil || n != 1 {
 		t.Fatalf("forced downgrade: n=%d err=%v want 1", n, err)
 	}
 	if v := mustManifest(t, dir).Recorded("claude", "go"); v != "3.0.0" {
