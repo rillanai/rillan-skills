@@ -1,17 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Rillan AI LLC
 // SPDX-License-Identifier: Apache-2.0
 
-// Package install writes embedded skill packs into a target repository using
-// the layout each tool expects for project-scoped skills.
+// Package install writes embedded skill packs into a target repository (or the
+// user's home, for --global) using each tool's native skills directory.
 //
 // Each pack is a directory holding a router SKILL.md plus zero or more
-// `<mode>.md` files. Tools that support bundled, progressively-disclosed files
-// (Claude, Codex) get the directory verbatim; OpenCode, which uses single-file
-// agents, gets one self-contained file assembled from the router plus every
-// mode body.
+// `<mode>.md` files, and every supported tool loads that directory verbatim.
+// Every tool other than Claude reads the cross-tool `.agents/skills` directory,
+// so it is written once per run, with one manifest entry per tool.
 package install
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -38,6 +39,7 @@ const (
 	ToolClaude   Tool = "claude"
 	ToolCodex    Tool = "codex"
 	ToolOpenCode Tool = "opencode"
+	ToolCopilot  Tool = "copilot"
 	// ToolGrok is recognized so users can request it explicitly, but it has no
 	// well-defined skills directory. The installer skips it with a clear
 	// warning and a manual-copy hint rather than failing the whole run.
@@ -48,7 +50,7 @@ const (
 // Tools without a resolvable skills directory (e.g. Grok) are included so
 // "--tool all" can report them as skipped rather than silently omitting them.
 func AllTools() []Tool {
-	return []Tool{ToolClaude, ToolCodex, ToolOpenCode, ToolGrok}
+	return []Tool{ToolClaude, ToolCodex, ToolOpenCode, ToolCopilot, ToolGrok}
 }
 
 // Options control an install run.
@@ -56,8 +58,13 @@ type Options struct {
 	Target string // target repo dir (project install); ignored when Global is set
 	Tools  []Tool
 	Packs  []string
-	DryRun bool
-	Force  bool
+	// ToolPacks, when set, narrows the packs installed for each tool to the
+	// listed names (Packs must still contain all of them). update uses it to
+	// refresh exactly what the manifest records in a single run, so shared
+	// directories are still written once.
+	ToolPacks map[Tool][]string
+	DryRun    bool
+	Force     bool
 	// Global installs into each tool's user-level config directory under Home
 	// instead of into a per-repository target.
 	Global bool
@@ -67,10 +74,9 @@ type Options struct {
 	Logger func(format string, args ...any)
 }
 
-// SkillsDir returns the directory under which a tool's packs are written, and
-// whether the tool is supported in the requested mode. For directory-based
-// tools (Claude, Codex) this is the parent of the per-pack directories; for
-// OpenCode it is the directory that holds the single-file agents.
+// SkillsDir returns the directory under which a tool's per-pack skill
+// directories are written, and whether the tool is supported in the requested
+// mode.
 //
 // When global is true, target is ignored and paths are resolved under home;
 // otherwise they are resolved under target. Tools with no resolvable directory
@@ -80,11 +86,9 @@ func SkillsDir(t Tool, target, home string, global bool) (string, bool) {
 		switch t {
 		case ToolClaude:
 			return filepath.Join(home, ".claude", "skills"), true
-		case ToolCodex:
-			return filepath.Join(home, ".codex", "skills"), true
-		case ToolOpenCode:
-			// OpenCode loads user-level agents from the XDG config dir.
-			return filepath.Join(home, ".config", "opencode", "agent"), true
+		case ToolCodex, ToolOpenCode, ToolCopilot:
+			// All read the cross-tool user skills directory.
+			return filepath.Join(home, ".agents", "skills"), true
 		default:
 			return "", false
 		}
@@ -92,13 +96,56 @@ func SkillsDir(t Tool, target, home string, global bool) (string, bool) {
 	switch t {
 	case ToolClaude:
 		return filepath.Join(target, ".claude", "skills"), true
-	case ToolCodex:
-		return filepath.Join(target, ".codex", "skills"), true
-	case ToolOpenCode:
-		return filepath.Join(target, ".opencode", "agents"), true
+	case ToolCodex, ToolOpenCode, ToolCopilot:
+		return filepath.Join(target, ".agents", "skills"), true
 	default:
 		return "", false
 	}
+}
+
+// legacyLayout is where rillan-skills v1.2.x and earlier wrote a tool's packs.
+// It is only read: uninstall's no-manifest fallback looks there, and installs
+// move manifest-recorded packs out of it.
+type legacyLayout struct {
+	base string
+	// singleFile marks the old OpenCode layout: one `<pack>.md` agent file
+	// instead of a pack directory.
+	singleFile bool
+}
+
+// legacySkillsDir returns the pre-v1.3 layout for tools whose location changed.
+func legacySkillsDir(t Tool, target, home string, global bool) (legacyLayout, bool) {
+	root := target
+	if global {
+		root = home
+	}
+	switch t {
+	case ToolCodex:
+		return legacyLayout{base: filepath.Join(root, ".codex", "skills")}, true
+	case ToolOpenCode:
+		if global {
+			return legacyLayout{base: filepath.Join(home, ".config", "opencode", "agent"), singleFile: true}, true
+		}
+		return legacyLayout{base: filepath.Join(target, ".opencode", "agents"), singleFile: true}, true
+	default:
+		return legacyLayout{}, false
+	}
+}
+
+// path is the unit a legacy install of pack occupies.
+func (l legacyLayout) path(pack string) string {
+	if l.singleFile {
+		return filepath.Join(l.base, pack+".md")
+	}
+	return filepath.Join(l.base, pack)
+}
+
+// router is the legacy file carrying the version marker.
+func (l legacyLayout) router(pack string) string {
+	if l.singleFile {
+		return l.path(pack)
+	}
+	return filepath.Join(l.path(pack), routerFile)
 }
 
 // ManualHint returns guidance for tools the installer cannot target directly,
@@ -126,8 +173,8 @@ type Pack struct {
 }
 
 // Run installs the requested packs into the target for each requested tool. It
-// returns the number of packs that were written (or would be written, in
-// dry-run mode).
+// returns the number of pack directories that were written (or would be
+// written, in dry-run mode); a directory shared by several tools counts once.
 func Run(efs fs.FS, opts Options) (int, error) {
 	if opts.Logger == nil {
 		opts.Logger = func(string, ...any) {}
@@ -172,7 +219,7 @@ func Run(efs fs.FS, opts Options) (int, error) {
 	}
 	man.Global = opts.Global
 
-	count := 0
+	r := &runner{opts: opts, root: root, man: man, current: map[string]Tool{}}
 	for _, t := range opts.Tools {
 		base, ok := SkillsDir(t, opts.Target, opts.Home, opts.Global)
 		if !ok {
@@ -184,58 +231,179 @@ func Run(efs fs.FS, opts Options) (int, error) {
 			continue
 		}
 		for _, p := range packs {
-			marker := routerDest(t, base, p.Name)
-			// The manifest is the authoritative record; fall back to the
-			// installed router's version marker for installs predating it.
-			recorded := man.Recorded(string(t), p.Name)
-			if recorded == "" {
-				if existing, ok := readVersion(marker); ok {
-					recorded = existing
-				}
-			}
-			kind := classify(recorded, p.Version)
-			if !opts.Force && kind == changeSame && p.Version != "" {
-				opts.Logger("[=] %s/%s: up-to-date (v%s)", t, p.Name, p.Version)
+			if opts.ToolPacks != nil && !contains(opts.ToolPacks[t], p.Name) {
 				continue
 			}
-			if !opts.Force && kind == changeDown {
-				opts.Logger("[!] %s/%s: installed v%s is newer than bundled v%s — skipping (use --force to downgrade)", t, p.Name, recorded, p.Version)
-				continue
+			if err := r.installPack(t, base, p); err != nil {
+				return r.count, err
 			}
-			if opts.DryRun {
-				opts.Logger("[dry-run] %s/%s %s -> %s", t, p.Name, changeVerb(kind, recorded, p.Version), marker)
-				count++
-				continue
-			}
-			if err := writePack(t, base, p); err != nil {
-				return count, fmt.Errorf("install %s: %w", p.Name, err)
-			}
-			man.upsert(Entry{
-				Tool:    string(t),
-				Pack:    p.Name,
-				Version: p.Version,
-				Files:   relFiles(root, packFiles(t, base, p)),
-			})
-			opts.Logger("[+] %s/%s %s -> %s", t, p.Name, changeVerb(kind, recorded, p.Version), marker)
-			count++
 		}
 	}
-	if count > 0 && !opts.DryRun {
+	if r.dirty && !opts.DryRun {
 		if err := man.Save(root); err != nil {
-			return count, fmt.Errorf("install: write manifest: %w", err)
+			return r.count, fmt.Errorf("install: write manifest: %w", err)
 		}
 	}
-	return count, nil
+	return r.count, nil
 }
 
-// writePack writes a pack under base using the layout the tool expects. base is
-// the resolved skills/agents directory for the tool (see SkillsDir).
-func writePack(t Tool, base string, p Pack) error {
-	if t == ToolOpenCode {
-		return writeFile(routerDest(t, base, p.Name), flattenForOpenCode(p))
+// runner carries the per-run state shared across tools.
+type runner struct {
+	opts  Options
+	root  string
+	man   *Manifest
+	count int
+	dirty bool
+	// current maps each pack directory known to hold the bundled version in
+	// this run (just written, or already up to date) to the tool that
+	// handled it, so tools sharing the directory do not write it again.
+	current map[string]Tool
+}
+
+func (r *runner) installPack(t Tool, base string, p Pack) error {
+	log := r.opts.Logger
+	dest := InstalledPath(base, p.Name)
+	marker := routerDest(base, p.Name)
+	files := relFiles(r.root, packFiles(base, p))
+	relDest := relPath(r.root, dest)
+
+	var prev *Entry
+	if i := r.man.find(string(t), p.Name); i >= 0 {
+		e := r.man.Entries[i]
+		prev = &e
 	}
-	// Claude, Codex: directory with SKILL.md + mode files.
-	dir := InstalledPath(t, base, p.Name)
+	// A recorded install outside the new pack directory was made by an older
+	// release at a since-changed path: write the new location, then remove
+	// the recorded old files.
+	moving := prev != nil && hasFileOutside(prev.Files, relDest)
+	entry := Entry{Tool: string(t), Pack: p.Name, Version: p.Version, Files: files}
+
+	if by, ok := r.current[dest]; ok {
+		log("[=] %s/%s: shares %s with %s — already current", t, p.Name, dest, by)
+		if r.opts.DryRun && moving {
+			log("[dry-run] %s/%s would remove old install %s", t, p.Name, strings.Join(prev.Files, ", "))
+		}
+		if !r.opts.DryRun {
+			if moving {
+				r.removeMoved(t, p.Name, prev.Files, relDest)
+			}
+			r.man.upsert(entry)
+			r.dirty = true
+		}
+		return nil
+	}
+
+	// Never write over something this installer did not put there: not even
+	// --force overrides this, since it would destroy user-authored content
+	// that shares a bundled pack's name. A move does not own the new path yet.
+	ownsDest := prev != nil && !moving
+	if !ownsDest && unmanagedOnDisk(base, p.Name) {
+		if moving {
+			log("[!] %s/%s: %s exists and was not installed by rillan-skills — leaving the old install in place (move it aside to migrate)", t, p.Name, dest)
+		} else {
+			log("[!] %s/%s: %s exists and was not installed by rillan-skills — skipping (move it aside to install the bundled pack)", t, p.Name, dest)
+		}
+		return nil
+	}
+
+	// The manifest is the authoritative record; fall back to the installed
+	// router's version marker for installs predating it or written by a tool
+	// sharing this directory.
+	recorded := ""
+	if prev != nil {
+		recorded = prev.Version
+	}
+	if recorded == "" {
+		if existing, ok := readVersion(marker); ok {
+			recorded = existing
+		}
+	}
+	kind := classify(recorded, p.Version)
+	if !r.opts.Force && !moving && kind == changeSame && p.Version != "" {
+		log("[=] %s/%s: up-to-date (v%s)", t, p.Name, p.Version)
+		r.current[dest] = t
+		if prev == nil && !r.opts.DryRun {
+			// Already on disk (via a sharing tool or a pre-manifest install):
+			// record it so update and uninstall see it for this tool too.
+			r.man.upsert(entry)
+			r.dirty = true
+		}
+		return nil
+	}
+	if !r.opts.Force && kind == changeDown {
+		log("[!] %s/%s: installed v%s is newer than bundled v%s — skipping (use --force to downgrade)", t, p.Name, recorded, p.Version)
+		return nil
+	}
+	verb := changeVerb(kind, recorded, p.Version)
+	if moving && kind == changeSame {
+		verb = fmt.Sprintf("moved v%s", p.Version)
+	}
+	if r.opts.DryRun {
+		if moving {
+			log("[dry-run] %s/%s move %s -> %s", t, p.Name, strings.Join(prev.Files, ", "), marker)
+		}
+		log("[dry-run] %s/%s %s -> %s", t, p.Name, verb, marker)
+		r.current[dest] = t
+		r.count++
+		return nil
+	}
+	if err := writePack(base, p); err != nil {
+		return fmt.Errorf("install %s: %w", p.Name, err)
+	}
+	r.current[dest] = t
+	log("[+] %s/%s %s -> %s", t, p.Name, verb, marker)
+	if moving {
+		r.removeMoved(t, p.Name, prev.Files, relDest)
+	}
+	r.man.upsert(entry)
+	r.dirty = true
+	r.count++
+	return nil
+}
+
+// removeMoved deletes the files an older install of (t, pack) recorded outside
+// relDest, now that the pack lives at relDest. Files another manifest entry
+// still records are kept.
+func (r *runner) removeMoved(t Tool, pack string, recorded []string, relDest string) {
+	var removed []string // display units: the old pack dir, or a single file
+	for _, rel := range recorded {
+		if isUnder(rel, relDest) || r.man.sharedBy(rel, string(t), pack, nil) {
+			continue
+		}
+		p, ok := safeJoin(r.root, rel)
+		if !ok {
+			r.opts.Logger("[!] %s/%s: refusing to remove out-of-scope path %q", t, pack, rel)
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			r.opts.Logger("[!] %s/%s: could not remove old file %s: %v", t, pack, p, err)
+			continue
+		}
+		pruneEmptyPackDir(p, pack)
+		unit := rel
+		if d := path.Dir(rel); path.Base(d) == pack {
+			unit = d + "/"
+		}
+		if !contains(removed, unit) {
+			removed = append(removed, unit)
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	// Drop the old tool directories too once nothing is left in them, so a
+	// moved install leaves no empty .codex/skills or .opencode/agents behind.
+	if old, ok := legacySkillsDir(t, r.opts.Target, r.opts.Home, r.opts.Global); ok {
+		if os.Remove(old.base) == nil {
+			_ = os.Remove(filepath.Dir(old.base))
+		}
+	}
+	r.opts.Logger("[~] %s/%s: removed old install at %s", t, pack, strings.Join(removed, ", "))
+}
+
+// writePack writes a pack's directory (SKILL.md + mode files) under base.
+func writePack(base string, p Pack) error {
+	dir := InstalledPath(base, p.Name)
 	if err := writeFile(filepath.Join(dir, routerFile), p.Router); err != nil {
 		return err
 	}
@@ -262,11 +430,8 @@ func changeVerb(kind changeKind, recorded, bundled string) string {
 }
 
 // packFiles lists the absolute files a pack writes under base, for the manifest.
-func packFiles(t Tool, base string, p Pack) []string {
-	if t == ToolOpenCode {
-		return []string{routerDest(t, base, p.Name)}
-	}
-	dir := InstalledPath(t, base, p.Name)
+func packFiles(base string, p Pack) []string {
+	dir := InstalledPath(base, p.Name)
 	files := []string{filepath.Join(dir, routerFile)}
 	for _, m := range p.Modes {
 		files = append(files, filepath.Join(dir, m.Name))
@@ -279,50 +444,61 @@ func packFiles(t Tool, base string, p Pack) []string {
 func relFiles(root string, abs []string) []string {
 	out := make([]string, 0, len(abs))
 	for _, f := range abs {
-		if rel, err := filepath.Rel(root, f); err == nil {
-			out = append(out, filepath.ToSlash(rel))
-		} else {
-			out = append(out, filepath.ToSlash(f))
-		}
+		out = append(out, relPath(root, f))
 	}
 	return out
 }
 
-// InstalledPath returns the on-disk path a pack occupies under base: a per-pack
-// directory for directory-based tools (Claude, Codex), or the single agent file
-// for OpenCode. It is the unit removed on uninstall.
-func InstalledPath(t Tool, base, pack string) string {
-	if t == ToolOpenCode {
-		return filepath.Join(base, pack+".md")
+func relPath(root, abs string) string {
+	if rel, err := filepath.Rel(root, abs); err == nil {
+		return filepath.ToSlash(rel)
 	}
+	return filepath.ToSlash(abs)
+}
+
+// isUnder reports whether the slash-relative path rel lies inside dir.
+func isUnder(rel, dir string) bool {
+	return strings.HasPrefix(rel, strings.TrimSuffix(dir, "/")+"/")
+}
+
+func hasFileOutside(files []string, dir string) bool {
+	for _, f := range files {
+		if !isUnder(f, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneEmptyPackDir removes the directory holding a just-removed file when it
+// is the pack's own directory and is now empty. Shared parents (a tool's
+// skills or agents directory) are never removed.
+func pruneEmptyPackDir(file, pack string) {
+	dir := filepath.Dir(file)
+	if filepath.Base(dir) == pack {
+		_ = os.Remove(dir) // fails harmlessly when not empty
+	}
+}
+
+// InstalledPath returns the pack directory under base. It is the unit removed
+// on uninstall.
+func InstalledPath(base, pack string) string {
 	return filepath.Join(base, pack)
 }
 
-// routerDest returns the file whose version is checked for idempotent installs:
-// the router SKILL.md for directory tools, or the single agent file for OpenCode.
-func routerDest(t Tool, base, pack string) string {
-	if t == ToolOpenCode {
-		return InstalledPath(t, base, pack)
-	}
-	return filepath.Join(InstalledPath(t, base, pack), routerFile)
-}
-
-// flattenForOpenCode assembles a pack into a single self-contained agent file:
-// the router (frontmatter + body) followed by each mode body under a heading.
-// The router's version comment stays first so idempotency still works.
-func flattenForOpenCode(p Pack) []byte {
-	var b strings.Builder
-	b.Write(p.Router)
-	for _, m := range p.Modes {
-		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
-			b.WriteString("\n")
-		}
-		b.WriteString("\n## ")
-		b.WriteString(strings.TrimSuffix(m.Name, ".md"))
-		b.WriteString("\n\n")
-		b.Write(m.Contents)
-	}
-	return []byte(b.String())
+// routerDest returns the router SKILL.md whose version is checked for
+// idempotent installs.
+func routerDest(base, pack string) string {
+	return filepath.Join(InstalledPath(base, pack), routerFile)
 }
 
 func writeFile(dest string, contents []byte) error {
@@ -335,7 +511,7 @@ func writeFile(dest string, contents []byte) error {
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := io.Copy(tmp, strings.NewReader(string(contents))); err != nil {
+	if _, err := io.Copy(tmp, bytes.NewReader(contents)); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -379,6 +555,11 @@ func loadPacks(efs fs.FS, names []string) ([]Pack, error) {
 		if p.Router == nil {
 			return nil, fmt.Errorf("pack %q has no %s", name, routerFile)
 		}
+		// Skill loaders (VS Code / Copilot in particular) silently drop a
+		// skill whose frontmatter name differs from its directory name.
+		if got := frontmatterName(p.Router); got != name {
+			return nil, fmt.Errorf("pack %q: %s frontmatter name is %q, must match the directory name", name, routerFile, got)
+		}
 		sort.Slice(modes, func(i, j int) bool { return modes[i].Name < modes[j].Name })
 		p.Modes = modes
 		out = append(out, p)
@@ -386,11 +567,56 @@ func loadPacks(efs fs.FS, names []string) ([]Pack, error) {
 	return out, nil
 }
 
+// frontmatterName returns the `name:` value from a SKILL.md YAML frontmatter
+// block, or "" when there is no frontmatter or no name.
+func frontmatterName(body []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	if !sc.Scan() || strings.TrimSpace(sc.Text()) != "---" {
+		return ""
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "---" {
+			return ""
+		}
+		if v, ok := strings.CutPrefix(line, "name:"); ok {
+			return strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return ""
+}
+
 func parseVersion(body []byte) string {
 	if m := versionCommentExpr.FindSubmatch(body); len(m) == 2 {
 		return string(m[1])
 	}
 	return ""
+}
+
+// managedOnDisk reports whether the pack's router at base carries a version
+// marker, identifying an install by this tool (including installs that predate
+// the manifest).
+func managedOnDisk(base, pack string) bool {
+	_, ok := readVersion(routerDest(base, pack))
+	return ok
+}
+
+// unmanagedOnDisk reports whether the pack's install path holds content this
+// installer did not write: it exists, is not an empty directory, and has no
+// version-marked router.
+func unmanagedOnDisk(base, pack string) bool {
+	p := InstalledPath(base, pack)
+	st, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if st.IsDir() {
+		entries, err := os.ReadDir(p)
+		if err == nil && len(entries) == 0 {
+			return false
+		}
+	}
+	return !managedOnDisk(base, pack)
 }
 
 // readVersion returns the version comment of an installed skill file if it

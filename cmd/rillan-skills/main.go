@@ -48,7 +48,7 @@ Commands:
 Common flags:
   --target string   Target repository directory (default ".")
   --packs string    Comma-separated pack list, overrides detection (e.g. "go,kubernetes")
-  --tool string     Comma-separated tool list: claude,codex,opencode,grok or "all" (default "claude")
+  --tool string     Comma-separated tool list: claude,codex,opencode,copilot,grok or "all" (default "claude")
   --global          Install into each tool's user-level config dir instead of a repo
   --dry-run         Show what would happen without writing files
   --force           Overwrite installed files even when versions match
@@ -115,7 +115,7 @@ func parseCommon(name string, args []string) (*commonFlags, []string, error) {
 	c := &commonFlags{}
 	fs.StringVar(&c.target, "target", ".", "Target repository directory")
 	fs.StringVar(&c.packs, "packs", "", "Comma-separated pack list (overrides detection)")
-	fs.StringVar(&c.tools, "tool", "claude", "Comma-separated tool list: claude,codex,opencode,grok or \"all\"")
+	fs.StringVar(&c.tools, "tool", "claude", "Comma-separated tool list: claude,codex,opencode,copilot,grok or \"all\"")
 	fs.BoolVar(&c.dryRun, "dry-run", false, "Show what would happen without writing files")
 	fs.BoolVar(&c.force, "force", false, "Overwrite installed files even when versions match")
 	fs.BoolVar(&c.global, "global", false, "Install into each tool's user-level config dir instead of a repo")
@@ -141,10 +141,10 @@ func resolveTools(s string) ([]install.Tool, error) {
 			return install.AllTools(), nil
 		}
 		switch install.Tool(t) {
-		case install.ToolClaude, install.ToolCodex, install.ToolOpenCode, install.ToolGrok:
+		case install.ToolClaude, install.ToolCodex, install.ToolOpenCode, install.ToolCopilot, install.ToolGrok:
 			out = append(out, install.Tool(t))
 		default:
-			return nil, fmt.Errorf("unknown tool %q (valid: claude, codex, opencode, grok, all)", t)
+			return nil, fmt.Errorf("unknown tool %q (valid: claude, codex, opencode, copilot, grok, all)", t)
 		}
 	}
 	if len(out) == 0 {
@@ -400,15 +400,23 @@ func runUpdate(args []string) error {
 		opts.Target = root
 	}
 
-	total := 0
+	// One run across every recorded tool, so packs in a directory shared by
+	// several tools are written once, and packs recorded at pre-v1.3 paths
+	// move to the current ones.
+	opts.ToolPacks = map[install.Tool][]string{}
 	for _, tool := range order {
-		opts.Tools = []install.Tool{install.Tool(tool)}
-		opts.Packs = byTool[tool]
-		n, rerr := install.Run(rillanskills.Skills, opts)
-		if rerr != nil {
-			return rerr
+		t := install.Tool(tool)
+		opts.Tools = append(opts.Tools, t)
+		opts.ToolPacks[t] = byTool[tool]
+		for _, p := range byTool[tool] {
+			if !slices.Contains(opts.Packs, p) {
+				opts.Packs = append(opts.Packs, p)
+			}
 		}
-		total += n
+	}
+	total, err := install.Run(rillanskills.Skills, opts)
+	if err != nil {
+		return err
 	}
 	verb := "updated"
 	if *dryRun {

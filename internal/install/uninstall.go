@@ -43,7 +43,8 @@ type UninstallOptions struct {
 // Uninstall removes the packs this installer recorded, per tool. It uses the
 // manifest as the source of truth for which files to delete so it never
 // removes unrelated files sharing a skills directory; for tools with no
-// manifest entry it falls back to removing known pack paths that exist on disk.
+// manifest entry it falls back to removing known pack paths whose router
+// carries a version marker.
 func Uninstall(opts UninstallOptions) (int, error) {
 	if opts.Logger == nil {
 		opts.Logger = func(string, ...any) {}
@@ -76,6 +77,13 @@ func Uninstall(opts UninstallOptions) (int, error) {
 		return 0, fmt.Errorf("uninstall: read manifest: %w", err)
 	}
 
+	// Tools being uninstalled in this run: their entries do not keep a shared
+	// file alive, since they are going away too.
+	uninstalling := map[string]bool{}
+	for _, t := range opts.Tools {
+		uninstalling[string(t)] = true
+	}
+
 	removed := 0
 	changed := false
 	for _, t := range opts.Tools {
@@ -102,8 +110,15 @@ func Uninstall(opts UninstallOptions) (int, error) {
 					continue
 				}
 				files := man.Entries[idx].Files
-				didRemove := false
+				didRemove, kept := false, false
 				for _, rel := range files {
+					// A tool sharing this directory (e.g. Copilot alongside
+					// Codex in .agents/skills) that stays installed still
+					// needs the file.
+					if man.sharedBy(rel, string(t), pack, uninstalling) {
+						kept = true
+						continue
+					}
 					// The manifest is repo/user-writable, so never trust a
 					// recorded path: only remove paths that resolve inside the
 					// scope root (no absolute paths, no ".." escapes).
@@ -114,11 +129,13 @@ func Uninstall(opts UninstallOptions) (int, error) {
 					}
 					if removePath(p, opts) {
 						didRemove = true
+						if !opts.DryRun {
+							pruneEmptyPackDir(p, pack)
+						}
 					}
 				}
-				// Drop the now-empty pack directory for directory-based tools.
-				if t != ToolOpenCode {
-					_ = os.Remove(InstalledPath(t, base, pack))
+				if kept {
+					opts.Logger("[=] %s/%s: files kept — still installed for another tool sharing the directory", t, pack)
 				}
 				if didRemove {
 					removed++
@@ -132,14 +149,31 @@ func Uninstall(opts UninstallOptions) (int, error) {
 		}
 
 		// Fallback: no manifest record for this tool — remove known pack paths
-		// that are present on disk.
+		// (current and pre-v1.3 locations) that are present on disk, but only
+		// when their router carries this installer's version marker. A
+		// same-named path without one belongs to the user and is left alone,
+		// and a path another tool's manifest entry records stays with it.
+		layouts := []legacyLayout{{base: base}}
+		if old, ok := legacySkillsDir(t, opts.Target, opts.Home, opts.Global); ok {
+			layouts = append(layouts, old)
+		}
 		for _, pack := range opts.KnownPacks {
-			p := InstalledPath(t, base, pack)
-			if _, err := os.Stat(p); err != nil {
-				continue
-			}
-			if removePath(p, opts) {
-				removed++
+			for _, l := range layouts {
+				p := l.path(pack)
+				if _, err := os.Stat(p); err != nil {
+					continue
+				}
+				if man.recordsAt(relPath(root, p)) {
+					opts.Logger("[=] %s/%s: %s is recorded for another tool — leaving it", t, pack, p)
+					continue
+				}
+				if _, ok := readVersion(l.router(pack)); !ok {
+					opts.Logger("[!] %s/%s: %s was not installed by rillan-skills (no manifest entry or version marker) — leaving it", t, pack, p)
+					continue
+				}
+				if removePath(p, opts) {
+					removed++
+				}
 			}
 		}
 	}
