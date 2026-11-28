@@ -45,7 +45,7 @@ remove exactly the recorded files. Exercise both:
 
 ## Coding Style & Naming Conventions
 
-Keep Markdown direct and tool-oriented. Use short sections, imperative guidance, and fenced examples only where they add value. Each pack's router is `skills/<pack>/SKILL.md` (with YAML frontmatter); mode files are `skills/<pack>/<mode>.md` (no frontmatter — only `SKILL.md` is registered as a skill). Preserve the top-of-file metadata format. `SKILL.md` carries frontmatter then the comment headers; mode files carry just the comment headers:
+Keep Markdown direct and tool-oriented. Use short sections, imperative guidance, and fenced examples only where they add value. Each pack's router is `skills/<pack>/SKILL.md` (with YAML frontmatter); mode files are `skills/<pack>/<mode>.md` (no frontmatter — only `SKILL.md` is registered as a skill), and optional helper scripts are `skills/<pack>/scripts/<name>.py` (see "Pack helper scripts"). Preserve the top-of-file metadata format. `SKILL.md` carries frontmatter then the comment headers; mode files carry just the comment headers:
 
 - `name:` + `description:` YAML frontmatter (router `SKILL.md` only)
 - `<!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->`
@@ -53,6 +53,16 @@ Keep Markdown direct and tool-oriented. Use short sections, imperative guidance,
 - `<!-- version: X.Y.Z -->` (the router's version drives install idempotency for the whole pack)
 
 For Go code, follow standard `gofmt` + `go vet` conventions. Keep `cmd/rillan-skills/main.go` thin; put real logic in `internal/`.
+
+### Pack helper scripts
+
+A pack may ship helper scripts in `skills/<pack>/scripts/`. They install executable under the pack directory, are recorded in the manifest like mode files, and are removed on uninstall or when a later version drops them. Add one only for a step with one right answer and a fixed output shape — an inventory, a count, a render-and-validate loop — where doing it by hand is slow or error-prone. Judgment stays in the Markdown.
+
+- **Form.** Top-level `scripts/<name>.py` only (lowercase, `[a-z0-9_-]`); the installer rejects anything else. First line `#!/usr/bin/env python3`, then the SPDX comment headers and a module docstring. Python 3.10+ standard library only, so it runs unchanged on Linux, macOS and Windows: `pathlib` for paths, `subprocess` with an argument list (never `shell=True`).
+- **Safety.** Read the target checkout; write only to stdout or to an `--out DIR` the script creates. No network access, no edits to the repository, no installs. External tools (`go`, `cargo`, `helm`, `kustomize`, `kubeconform`, …) are optional: find them with `shutil.which`, and if one is missing, say which and exit 3.
+- **Interface.** `argparse` with a `--help` that documents every option and the output. `--root PATH` (default `.`) selects the checkout. Exit 0 on success, 1 when the script ran and found failures (e.g. validation errors), 2 on usage errors, 3 when a required tool is missing. Output is deterministic: sort rows, use the `csv` module for CSV, and label anything heuristic as `INFERENCE` rather than presenting it as exact.
+- **Skill text.** The mode file that uses a script names it relative to its own directory (`scripts/<name>.py` next to this file — under `.claude/skills/<pack>/` or `.agents/skills/<pack>/` once installed), shows the invocation, and keeps a manual fallback for when the script can't run. Never use host path variables such as `${CLAUDE_SKILL_DIR}`.
+- **Tests.** `tests/skills/<pack>/test_<name>.py` with fixtures beside it, run by `task scripts:test` and the CI `skill-scripts` job (Ubuntu and Windows). Use the helpers in `tests/skills/_util.py`; tests that need a tool not on `PATH` skip via `require_tools`. `tests/skills/test_contract.py` checks every script against the rules above.
 
 ## Testing Guidelines
 
