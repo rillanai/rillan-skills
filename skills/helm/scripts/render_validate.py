@@ -21,6 +21,7 @@ and never modifies a chart. Works with Helm 3 and Helm 4 command lines.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -33,7 +34,9 @@ from pathlib import Path
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_NO_TOOL = 0, 1, 2, 3
 # Helm's release-name rule (DNS-1123 label, at most 53 characters).
 RELEASE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-SKIP_DIRS = {".git", "node_modules"}
+# Vendored, build and Go-ignored trees skipped by default (plus any name
+# starting with ".", "_" or "-").
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
 YAML_SUFFIXES = (".yaml", ".yml")
 
 EPILOG = """\
@@ -47,9 +50,12 @@ output:
   "profiles": [{"profile", "values", "lint", "render", "resources", "kinds",
   "validate", "out", "errors"}]}]}.
 
-  Directories whose name starts with "-" are never scanned (such a path
-  could be parsed as a flag); any that hold a chart are listed as skipped.
-  Every path handed to helm is absolute.
+  Discovery never descends into hidden directories (".*", e.g. .git and
+  agent worktrees under .claude/), names starting with "_" or "-" (a "-"
+  path could be parsed as a flag), node_modules, vendor, target, dist,
+  build, __pycache__, testdata, or any --exclude match. Every pruned
+  directory is listed with its reason ("skipped:" lines; "skipped" in
+  --json). Every path handed to helm is absolute.
 
 network:
   The script itself never uses the network. --dependency-build runs
@@ -71,29 +77,56 @@ exit codes:
 # Discovery (no external tools needed)
 # --------------------------------------------------------------------------
 
-def find_charts(root, include_subcharts=False, skipped=None):
+def skip_reason(name, rel, excludes):
+    """Why discovery should not descend into a directory, or None."""
+    if name.startswith("-"):
+        return "name starts with '-' (could be read as a flag)"
+    if name.startswith("."):
+        return "hidden directory"
+    if name.startswith("_"):
+        return "name starts with '_'"
+    for pattern in excludes:
+        if fnmatch.fnmatchcase(rel, pattern):
+            return f"--exclude {pattern}"
+    if name in SKIP_DIRS:
+        return "vendored/build tree"
+    return None
+
+
+def find_charts(root, include_subcharts=False, skipped=None, excludes=()):
     """Return sorted chart directories under root.
 
-    Skips .git and node_modules. Vendored charts/*.tgz archives are files and
-    are never charts. Unpacked subcharts under a chart's charts/ directory are
-    included only when include_subcharts is true. Directories whose name starts
-    with "-" are never descended into (such a path could be read as a flag);
-    when one holds a Chart.yaml anywhere below it, its path relative to root is
-    appended to `skipped`.
+    Directories are pruned (never descended into) when skip_reason() says so:
+    hidden (".*", which covers .git and agent worktrees under .claude/), names
+    starting with "_" or "-", node_modules/vendor/target/dist/build/
+    __pycache__/testdata, and any --exclude glob matched against the path
+    relative to root. Vendored charts/*.tgz archives are files and never charts.
+    Unpacked subcharts under a chart's charts/ directory are included only
+    when include_subcharts is true. Each pruned directory is appended to
+    `skipped` as (relative path, reason).
     """
     root = Path(root)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for d in [d for d in dirnames if d.startswith("-")]:
-            dirnames.remove(d)
-            unsafe = Path(dirpath) / d
-            if skipped is not None and any(unsafe.rglob("Chart.yaml")):
-                skipped.append(unsafe.relative_to(root).as_posix())
+        here = Path(dirpath)
+        keep = []
+        for d in sorted(dirnames):
+            rel = (here / d).relative_to(root).as_posix()
+            reason = skip_reason(d, rel, excludes)
+            if reason is None and d == "charts" and "Chart.yaml" in filenames and not include_subcharts:
+                if any((here / d / e / "Chart.yaml").is_file() for e in os.listdir(here / d)):
+                    reason = "subcharts (use --include-subcharts)"
+                else:
+                    continue  # only vendored archives: nothing to report
+            if reason is None:
+                keep.append(d)
+            elif skipped is not None:
+                skipped.append((rel, reason))
+        dirnames[:] = keep
         if "Chart.yaml" in filenames:
-            found.append(Path(dirpath))
-            if not include_subcharts and "charts" in dirnames:
-                dirnames.remove("charts")
+            found.append(here)
+    if skipped is not None:
+        skipped.sort()
     return sorted(found, key=lambda p: p.as_posix())
 
 
@@ -363,6 +396,9 @@ def build_parser():
     p.add_argument("--root", default=".", help="checkout to scan for charts (default: .)")
     p.add_argument("--include-subcharts", action="store_true",
                    help="also treat unpacked subcharts under <chart>/charts/ as charts")
+    p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                   help="skip directories (and charts) whose path relative to --root matches "
+                        "GLOB, e.g. 'legacy/*' (repeatable; fnmatch syntax, '*' also matches '/')")
     p.add_argument("--values", action="append", metavar="FILE",
                    help="extra values file applied as its own profile to every chart (repeatable)")
     p.add_argument("--release", default="release",
@@ -399,10 +435,10 @@ def main(argv=None):
             parser.error(f"--values {v!r} is not a file")
 
     skipped = []
-    charts = find_charts(root, args.include_subcharts, skipped)
-    for s in skipped:
-        print(f"skipped: {s}: directory name starts with '-'", file=sys.stderr)
+    charts = find_charts(root, args.include_subcharts, skipped, args.exclude)
     if not charts:
+        for path, reason in skipped:
+            print(f"skipped: {path}: {reason}", file=sys.stderr)
         print(f"no charts (Chart.yaml) found under {root}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -415,7 +451,7 @@ def main(argv=None):
     report = {
         "helm": tool_version([helm, "version", "--short"]),
         "kubeconform": tool_version([kubeconform, "-v"]) if kubeconform else None,
-        "skipped": [{"path": s, "reason": "directory name starts with '-'"} for s in skipped],
+        "skipped": [{"path": path, "reason": reason} for path, reason in skipped],
         "charts": [],
     }
     with tempfile.TemporaryDirectory(prefix="render-validate-") as work:

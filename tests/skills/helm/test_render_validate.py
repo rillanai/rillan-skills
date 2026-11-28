@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for skills/helm/scripts/render_validate.py."""
 
-import importlib.util
 import json
 import os
 import shutil
@@ -11,20 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.skills._util import require_tools, run_script, script_path
+from tests.skills._util import load_script, require_tools, run_script
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SCRIPT = "render_validate.py"
 
-
-def load_module():
-    spec = importlib.util.spec_from_file_location("render_validate", script_path("helm", SCRIPT))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-rv = load_module()
+rv = load_script("helm", SCRIPT)
 
 
 def write(path, text=""):
@@ -53,9 +44,61 @@ class Discovery(unittest.TestCase):
         write(self.tmp / "app/charts/vendored-1.0.0.tgz")
         write(self.tmp / ".git/x/Chart.yaml", "name: x\n")
         write(self.tmp / "web/node_modules/y/Chart.yaml", "name: y\n")
+        for d in ("vendor", "target", "dist", "build", "__pycache__", "testdata", "_old"):
+            write(self.tmp / d / "c/Chart.yaml", "name: c\n")
         labels = lambda cs: [rv.chart_label(c, self.tmp) for c in cs]
-        self.assertEqual(labels(rv.find_charts(self.tmp)), ["app"])
+        skipped = []
+        self.assertEqual(labels(rv.find_charts(self.tmp, skipped=skipped)), ["app"])
+        self.assertEqual(dict(skipped), {
+            ".git": "hidden directory",
+            "_old": "name starts with '_'",
+            "app/charts": "subcharts (use --include-subcharts)",
+            "build": "vendored/build tree",
+            "dist": "vendored/build tree",
+            "target": "vendored/build tree",
+            "testdata": "vendored/build tree",
+            "vendor": "vendored/build tree",
+            "__pycache__": "name starts with '_'",
+            "web/node_modules": "vendored/build tree",
+        })
+        self.assertEqual(skipped, sorted(skipped))
         self.assertEqual(labels(rv.find_charts(self.tmp, include_subcharts=True)), ["app", "app/charts/sub"])
+
+    def test_vendored_archives_only_not_reported(self):
+        write(self.tmp / "app/Chart.yaml", "name: app\n")
+        write(self.tmp / "app/charts/redis-1.0.0.tgz")
+        skipped = []
+        self.assertEqual(len(rv.find_charts(self.tmp, skipped=skipped)), 1)
+        self.assertEqual(skipped, [])
+
+    def test_hidden_worktree_copy_not_discovered(self):
+        write(self.tmp / "deploy/app/Chart.yaml", "name: app\n")
+        write(self.tmp / ".claude/worktrees/agent-1/deploy/app/Chart.yaml", "name: app\n")
+        skipped = []
+        charts = rv.find_charts(self.tmp, skipped=skipped)
+        self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["deploy/app"])
+        self.assertEqual(skipped, [(".claude", "hidden directory")])
+
+    def test_exclude_glob(self):
+        for c in ("deploy/app", "legacy/old", "legacy/older", "deploy/scratch-x"):
+            write(self.tmp / c / "Chart.yaml", "name: c\n")
+        skipped = []
+        charts = rv.find_charts(self.tmp, skipped=skipped, excludes=["legacy", "deploy/scratch-*"])
+        self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["deploy/app"])
+        self.assertEqual(skipped, [("deploy/scratch-x", "--exclude deploy/scratch-*"), ("legacy", "--exclude legacy")])
+
+    def test_exclude_cli_lists_skipped(self):
+        require_tools("helm")
+        root = self.tmp / "repo"
+        shutil.copytree(FIXTURES / "good", root / "keep")
+        shutil.copytree(FIXTURES / "good", root / "drop")
+        res = run_script("helm", SCRIPT, "--root", root, "--exclude", "drop", "--no-validate", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        report = json.loads(res.stdout)
+        self.assertEqual([c["chart"] for c in report["charts"]], ["keep"])
+        self.assertEqual(report["skipped"], [{"path": "drop", "reason": "--exclude drop"}])
+        table = run_script("helm", SCRIPT, "--root", root, "--exclude", "drop", "--no-validate")
+        self.assertIn("skipped: drop: --exclude drop", table.stdout)
 
     def test_profiles(self):
         chart = self.tmp / "c"
@@ -110,7 +153,8 @@ class Discovery(unittest.TestCase):
         skipped = []
         charts = rv.find_charts(self.tmp, include_subcharts=True, skipped=skipped)
         self.assertEqual([rv.chart_label(c, self.tmp) for c in charts], ["ok"])
-        self.assertEqual(sorted(skipped), ["-evil", "nested/--also"])
+        self.assertEqual([p for p, _ in skipped], ["-empty", "-evil", "nested/--also"])
+        self.assertTrue(all("'-'" in r for _, r in skipped))
 
     @unittest.skipIf(os.name == "nt", "stub helm is a POSIX shebang script")
     def test_dash_chart_never_reaches_helm(self):

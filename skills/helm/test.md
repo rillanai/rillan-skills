@@ -16,13 +16,13 @@ This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and sim
 - Report rendering or lint failures with the exact command and output that produced them.
 
 ## Lint And Render Every Profile
-Run the bundled script `scripts/render_validate.py` (next to this file — under `.claude/skills/helm/` or `.agents/skills/helm/` once installed) from the repository root:
+Run the bundled script from the repository root; `<skill-dir>` is the directory holding this pack's `SKILL.md` (`.claude/skills/helm/` or `.agents/skills/helm/` once installed):
 
 ```sh
 python3 <skill-dir>/scripts/render_validate.py --root . --strict [--out rendered/] [--json]
 ```
 
-It finds every chart (`Chart.yaml`; subcharts with `--include-subcharts`) and runs `helm lint` and `helm template` against every profile: chart defaults, each `values*.yaml` beside `Chart.yaml`, each file in `ci/`, and any `--values FILE`. Rendered streams are validated with kubeconform when it is on `PATH` (`--kubernetes-version`, `--schema-location`, `--ignore-missing-schemas`; kubeconform's default schema location is remote, so pass a local `--schema-location` or `--no-validate` offline). Missing dependencies are reported, not fetched, unless `--dependency-build` (networked; builds on a temporary copy). It never contacts a cluster or edits the chart. Exit 0 clean, 1 failures (details follow the table), 3 `helm` missing. Report the table, not a sample.
+It finds every chart (`Chart.yaml`; subcharts with `--include-subcharts`; hidden, vendored/build and `--exclude GLOB` trees are skipped and listed) and runs `helm lint` and `helm template` against every profile: chart defaults, each `values*.yaml` beside `Chart.yaml`, each file in `ci/`, and any `--values FILE`. Rendered streams are validated with kubeconform when it is on `PATH` (`--kubernetes-version`, `--schema-location`, `--ignore-missing-schemas`; kubeconform's default schema location is remote, so pass a local `--schema-location` or `--no-validate` offline). Missing dependencies are reported, not fetched, unless `--dependency-build` (networked; builds on a temporary copy). It never contacts a cluster or edits the chart. Exit 0 clean, 1 failures (details follow the table), 3 `helm` missing. Report the table, not a sample.
 
 `helm lint` treats `fail`/`required` as informational in lint mode (Helm 3 and 4), so a profile can lint clean and still fail to render; the RENDER column is the one that catches it.
 
