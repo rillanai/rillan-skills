@@ -116,7 +116,7 @@ NEXT: <exact next phase name>
 `<skill-dir>` is the directory holding this pack's `SKILL.md` (`.claude/skills/python/` or `.agents/skills/python/` once installed). It ships `scripts/inventory.py` (Python 3.10+, stdlib `ast`; never imports the target). Run it first and build both phases on its CSVs:
 
 ```bash
-python3 <skill-dir>/scripts/inventory.py --root <repo> --out <tmp>/py-audit [--exclude 'vendor/*']
+python3 <skill-dir>/scripts/inventory.py --root <repo> --out <tmp>/py-audit [--exclude 'src/*/generated']
 ```
 
 It writes `inventory.csv`, `entrypoints.csv`, `dependencies.csv`, `symbol_index.csv`, `module_index.csv`, and `unreviewed.csv` (already split into `.partNN.csv` at 500 rows) and prints totals. Exit 1 means some files could not be read or parsed (including `pyproject.toml`/`setup.cfg`): they are listed in `unreviewed.csv` and belong under `UNREVIEWED/INACCESSIBLE`. Rows it marks `INFERENCE` (framework apps, dynamic `__all__`, module names outside a package) stay `INFERENCE`. Purposes, importance tags, and config/secret sources remain your job. If the script cannot run, build the same tables by hand from file reads and `ast`/LSP evidence, keeping the column order below.

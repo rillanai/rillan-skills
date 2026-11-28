@@ -38,10 +38,11 @@ from pathlib import Path
 
 CHUNK_ROWS = 500
 
+# Directory names skipped by default, on top of every hidden (".*") and
+# underscore ("_*", which covers __pycache__) directory.
 SKIP_DIRS = {
-    ".git", ".hg", ".svn", ".venv", "venv", ".tox", ".nox", "node_modules",
-    "__pycache__", "build", "dist", ".eggs", ".mypy_cache", ".pytest_cache",
-    ".ruff_cache", ".pytype", ".pyre", "site-packages", "htmlcov",
+    "node_modules", "vendor", "target", "dist", "build", "testdata", "venv",
+    "site-packages", "htmlcov",
 }
 TEST_DIRS = {"tests", "test"}
 CONFIG_NAMES = {
@@ -363,16 +364,21 @@ def walk(root, excludes, out_dir):
         for d in sorted(dirnames):
             p = here / d
             rp = rel(p, root)
-            if d in SKIP_DIRS or d.endswith(".egg-info"):
-                if d != "__pycache__":
-                    skipped.append((rp, "skipped directory", "build, cache, VCS or virtualenv"))
+            if d == "__pycache__":
+                continue  # bytecode cache: skipped silently, it is never evidence
+            if d.startswith("."):
+                skipped.append((rp, "skipped directory", "hidden directory"))
+            elif d.startswith("_"):
+                skipped.append((rp, "skipped directory", "name starts with _"))
+            elif d in SKIP_DIRS or d.endswith(".egg-info"):
+                skipped.append((rp, "skipped directory", "vendored, build or virtualenv tree"))
             elif p.is_symlink():
                 skipped.append((rp, "skipped directory", "symlink not followed"))
             elif is_venv(p):
                 skipped.append((rp, "skipped directory", "virtualenv (pyvenv.cfg)"))
             elif out_dir is not None and p.resolve() == out_dir:
                 skipped.append((rp, "skipped directory", "--out directory"))
-            elif any(fnmatch.fnmatch(rp, pat) or fnmatch.fnmatch(d, pat) for pat in excludes):
+            elif any(fnmatch.fnmatch(rp, pat) for pat in excludes):
                 skipped.append((rp, "excluded", "--exclude"))
             else:
                 keep.append(d)
@@ -380,7 +386,7 @@ def walk(root, excludes, out_dir):
         for f in sorted(filenames):
             p = here / f
             rp = rel(p, root)
-            if any(fnmatch.fnmatch(rp, pat) or fnmatch.fnmatch(f, pat) for pat in excludes):
+            if any(fnmatch.fnmatch(rp, pat) for pat in excludes):
                 skipped.append((rp, "excluded", "--exclude"))
             elif p.is_symlink():
                 skipped.append((rp, "skipped file", "symlink not followed"))
@@ -1018,8 +1024,11 @@ def main(argv=None):
                          "script's own earlier CSVs there are replaced). Without it only "
                          "the summary is printed.")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
-                    help="skip files/directories whose root-relative path or name matches "
-                         "GLOB (repeatable), e.g. for vendored or generated code")
+                    help="skip files/directories whose path relative to --root matches GLOB "
+                         "(fnmatch, repeatable), e.g. 'gen' or 'src/*/generated'. Skipped by "
+                         "default: hidden (.*) and _* directories, node_modules, vendor, "
+                         "target, dist, build, testdata, venv, site-packages, htmlcov, "
+                         "*.egg-info, and any directory holding pyvenv.cfg")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -1182,7 +1191,7 @@ def main(argv=None):
       f"fixtures {c['fixtures']}); fully annotated {c['annotated']}/{c['annotatable']}; "
       f"docstrings {c['documented']}/{c['documentable']}")
     p(f"- unreviewed: {len(unreviewed)} ({len(parse_failures)} unreadable/unparsed)")
-    for u in parse_failures:
+    for u in unreviewed:
         p(f"  - {u['path']}: {u['reason']}: {u['detail']}")
     p("- callers/callees: left blank (not derivable from a per-file AST; INFERENCE if filled)")
     if written:

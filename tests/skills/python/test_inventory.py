@@ -6,29 +6,15 @@ The fixture directory has no __init__.py and no test*.py names, so unittest
 discovery never imports it; the script itself only parses it with ast."""
 
 import csv
-import importlib.util
-import re
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests.skills._util import run_script, script_path
+from tests.skills._util import load_script, run_script
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "proj"
-
-
-def load_module():
-    spec = importlib.util.spec_from_file_location("python_inventory", script_path("python", "inventory.py"))
-    mod = importlib.util.module_from_spec(spec)
-    # Keep skills/python/scripts/ free of __pycache__.
-    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.dont_write_bytecode = old
-    return mod
 
 
 def read_csv(path):
@@ -115,9 +101,14 @@ class InventoryFixture(unittest.TestCase):
             ("node_modules/pkg", "index.py", "x = 1\n"),
             ("src/demo/__pycache__", "core.cpython-310.pyc", ""),
             ("env", "pyvenv.cfg", "home = /usr\n"),
+            ("vendor/lib", "dep.py", "def vendored(): pass\n"),
+            ("_scratch", "tmp.py", "def scratch(): pass\n"),
         ):
             (cls.root / d).mkdir(parents=True, exist_ok=True)
             (cls.root / d / name).write_text(body, encoding="utf-8")
+        # A hidden copy of the whole package (as under .claude/worktrees/)
+        # must not be counted twice.
+        shutil.copytree(FIXTURE / "src", cls.root / ".claude" / "worktrees" / "copy" / "src")
         cls.out = cls.tmp / "out"
         cls.res = run_script("python", "inventory.py", "--root", cls.root, "--out", cls.out)
 
@@ -146,10 +137,22 @@ class InventoryFixture(unittest.TestCase):
         self.assertRegex(broken[0][2], r"^SyntaxError: .+ \(line 1\)$")
         others = [r for r in got[1:] if r[0] != "src/demo/broken.py"]
         self.assertEqual(others, [
-            [".venv", "skipped directory", "build, cache, VCS or virtualenv"],
+            [".claude", "skipped directory", "hidden directory"],
+            [".venv", "skipped directory", "hidden directory"],
+            ["_scratch", "skipped directory", "name starts with _"],
             ["env", "skipped directory", "virtualenv (pyvenv.cfg)"],
-            ["node_modules", "skipped directory", "build, cache, VCS or virtualenv"],
+            ["node_modules", "skipped directory", "vendored, build or virtualenv tree"],
+            ["vendor", "skipped directory", "vendored, build or virtualenv tree"],
         ])
+
+    def test_hidden_copy_not_counted(self):
+        for name in ("inventory.csv", "symbol_index.csv", "module_index.csv"):
+            with self.subTest(csv=name):
+                paths = [r[1] if name == "inventory.csv" else (r[2] if name == "module_index.csv" else r[0])
+                         for r in read_csv(self.out / name)[1:]]
+                self.assertFalse([x for x in paths if x.startswith(".claude")], paths)
+        self.assertIn("symbols: 20 ", self.res.stdout)
+        self.assertIn("- .claude: skipped directory: hidden directory", self.res.stdout)
 
     def test_deterministic(self):
         out2 = self.tmp / "out2"
@@ -190,12 +193,12 @@ class InventoryBehaviour(unittest.TestCase):
 
     def test_exclude_and_no_out(self):
         root = self.tmp / "r"
-        (root / "vendor").mkdir(parents=True)
-        (root / "vendor" / "bad.py").write_text("def x(:\n", encoding="utf-8")
+        (root / "gen").mkdir(parents=True)
+        (root / "gen" / "bad.py").write_text("def x(:\n", encoding="utf-8")
         (root / "app.py").write_text(
             "from fastapi import FastAPI\napp = FastAPI()\n__all__ = ['app'] + []\n", encoding="utf-8"
         )
-        res = run_script("python", "inventory.py", "--root", root, "--exclude", "vendor")
+        res = run_script("python", "inventory.py", "--root", root, "--exclude", "gen")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("no CSVs written", res.stdout)
         self.assertIn("asgi_app 1", res.stdout)
@@ -219,7 +222,7 @@ class InventoryBehaviour(unittest.TestCase):
 
 class TomlReader(unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
+        self.mod = load_script("python", "inventory.py")
 
     def test_subset(self):
         data = self.mod.parse_toml(
