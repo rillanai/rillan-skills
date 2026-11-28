@@ -214,7 +214,10 @@ func underAny(path string, dirs ...string) bool {
 }
 
 // scan walks the target up to a reasonable depth and records files and dirs.
-// Skips vendored/build/.git directories and anything beyond depth 6.
+// Skips vendored/build/.git directories, test data (`testdata`, `fixtures`),
+// agent state under `.claude/` (its worktrees are whole-repo copies), and
+// anything beyond depth 6. Other dot-directories are scanned, since
+// `.github/workflows` drives CI/CD detection.
 func scan(root string) (*hits, error) {
 	root = filepath.Clean(root)
 	h := &hits{root: root, files: map[string]bool{}, dirs: map[string]bool{}}
@@ -225,6 +228,7 @@ func scan(root string) (*hits, error) {
 		"dist": true, "build": true, ".venv": true, "venv": true,
 		"__pycache__": true, ".tox": true, ".terraform": true, ".idea": true,
 		".vscode": true, ".next": true, "out": true,
+		"testdata": true, "fixtures": true, ".claude": true,
 	}
 
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

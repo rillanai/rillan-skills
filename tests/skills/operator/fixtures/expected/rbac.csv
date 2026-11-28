@@ -1,0 +1,4 @@
+file,line,groups,resources,verbs,resource_names,urls,namespace
+internal/controller/memcached_controller.go,24,cache.example.com,memcacheds,get;list;watch;update;patch,,,
+internal/controller/memcached_controller.go,25,cache.example.com,memcacheds/status,get;update;patch,,,
+internal/controller/memcached_controller.go,26,apps,deployments,get;list;watch;create;update;patch;delete,,,
