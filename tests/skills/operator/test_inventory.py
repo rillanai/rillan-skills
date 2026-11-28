@@ -20,6 +20,74 @@ NAMES = ("inventory.csv", "api_index.csv", "controller_index.csv", "rbac.csv", "
 # Normalize line endings so a CRLF checkout (Windows) compares equal.
 EXPECTED = {n: (EXPECTED_DIR / n).read_text(encoding="utf-8").replace("\r\n", "\n") for n in NAMES}
 
+# Edge cases from review, written to a temp module per test.
+EDGE_GO = {
+    "a/a.go": """package a
+
+const fin = "old"
+
+var varFin = "var-old"
+
+type R struct{}
+
+func (R) Reconcile() {}
+
+func (r R) SetupWithManager(mgr int) error {
+	b := ctrl.NewControllerManagedBy(mgr)
+	b = b.For(&X{})
+	b.Owns(&Y{})
+	return b.Complete(r)
+}
+
+func shadowed(o int) {
+	fin := "new"
+	controllerutil.AddFinalizer(o, fin)
+	controllerutil.RemoveFinalizer(o, varFin)
+	const local = "local"
+	controllerutil.ContainsFinalizer(o, local)
+}
+
+func pkgConst(o int) { controllerutil.AddFinalizer(o, fin) }
+
+func SetupWebhook(mgr int) error {
+	w := ctrl.NewWebhookManagedBy(mgr)
+	w = w.For(&X{}).WithDefaulter(&D{})
+	return w.Complete()
+}
+""",
+    # Same receiver name as a/, but never registered.
+    "b/b.go": "package b\n\ntype R struct{}\n\nfunc (R) Reconcile() {}\n",
+}
+EDGE_YAML = {
+    "commented.yaml": (
+        "apiVersion: admissionregistration.k8s.io/v1\n"
+        "kind: ValidatingWebhookConfiguration # admission control\n"
+        "metadata:\n  name: vwc\n"
+        "webhooks:\n- name: v.example.com\n  failurePolicy: Fail\n"
+    ),
+    "flow.yaml": '{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "x"}}\n',
+    "flowmap.yaml": (
+        "apiVersion: admissionregistration.k8s.io/v1\n"
+        "kind: ValidatingAdmissionPolicy\n"
+        "metadata:\n  name: p\n"
+        'spec: {failurePolicy: Fail, validations: [{expression: "true"}]}\n'
+    ),
+    "list.yaml": (
+        "apiVersion: v1\nkind: List\nitems:\n"
+        "- apiVersion: admissionregistration.k8s.io/v1\n"
+        "  kind: ValidatingAdmissionPolicyBinding\n"
+        "  metadata:\n    name: listed\n"
+        "  spec:\n    policyName: p\n"
+    ),
+}
+
+
+def read_rows(path):
+    import csv
+
+    with open(path, encoding="utf-8", newline="") as fh:
+        return list(csv.reader(fh))[1:]
+
 
 class InventoryTest(unittest.TestCase):
     def setUp(self):
@@ -87,11 +155,13 @@ class InventoryTest(unittest.TestCase):
         out.mkdir()
         (out / "controller_index.csv").write_text("stale\n", encoding="utf-8")
         (out / "controller_index.part09.csv").write_text("stale\n", encoding="utf-8")
-        (out / "controller_index.notes.csv").write_text("keep\n", encoding="utf-8")
+        survivors = ("controller_index.notes.csv", "controller_index.part01.backup.csv", "controller_index.part-notes.csv")
+        for name in survivors:
+            (out / name).write_text("keep\n", encoding="utf-8")
         res = run_script("operator", "inventory.py", "--root", FIXTURE, "--out", out, "--rows-per-part", "4")
         self.assertEqual(res.returncode, 0, res.stderr)
         header, *rows = EXPECTED["controller_index.csv"].splitlines(keepends=True)
-        parts = sorted(p.name for p in out.glob("controller_index.part*.csv"))
+        parts = sorted(p.name for p in out.glob("controller_index.part*.csv") if p.name not in survivors)
         self.assertEqual(parts, [f"controller_index.part0{n}.csv" for n in range(1, 5)])
         got = []
         for p in parts:
@@ -106,9 +176,84 @@ class InventoryTest(unittest.TestCase):
         # Back to the default limit: the parts go, the single file returns.
         res = run_script("operator", "inventory.py", "--root", FIXTURE, "--out", out)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(list(out.glob("controller_index.part*.csv")), [])
+        self.assertEqual([p for p in out.glob("controller_index.part*.csv") if p.name not in survivors], [])
         self.assertEqual((out / "controller_index.csv").read_text(encoding="utf-8"), EXPECTED["controller_index.csv"])
-        self.assertEqual((out / "controller_index.notes.csv").read_text(encoding="utf-8"), "keep\n")
+        for name in survivors:  # only <name>.csv and <name>.partNN.csv are ours
+            self.assertEqual((out / name).read_text(encoding="utf-8"), "keep\n", name)
+
+    def write_edge(self):
+        root = self.dir / "edge"
+        for rel, body in {"go.mod": "module example.com/edge\n\ngo 1.21\n", **EDGE_GO}.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(body, encoding="utf-8")
+        for name, body in EDGE_YAML.items():
+            (root / "config" / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / "config" / name).write_text(body, encoding="utf-8")
+        return root
+
+    def test_review_edge_cases(self):
+        require_working_tool("go", "version")
+        res, out = self.run_out(self.write_edge())
+        self.assertEqual(res.returncode, 1, res.stderr)
+        # Flow-style documents with a relevant kind are reported, not dropped.
+        self.assertIn("UNREVIEWED/INACCESSIBLE: 2\n", res.stdout)
+        self.assertIn("- config/flow.yaml:1: manifest not in plain block YAML", res.stdout)
+        self.assertIn("- config/flowmap.yaml:1: manifest not in plain block YAML", res.stdout)
+
+        # Lexical scope: a shadowing local is unresolved, a var is INFERENCE,
+        # consts (package-level or local) are exact.
+        self.assertEqual(sorted(read_rows(out / "finalizers.csv")), sorted([
+            ["fin", "AddFinalizer", "shadowed", "a/a.go", "20", "unresolved"],
+            ["var-old", "RemoveFinalizer", "shadowed", "a/a.go", "21", "INFERENCE"],
+            ["local", "ContainsFinalizer", "shadowed", "a/a.go", "23", "exact"],
+            ["old", "AddFinalizer", "pkgConst", "a/a.go", "26", "exact"],
+        ]))
+
+        ctl = read_rows(out / "controller_index.csv")
+        by_type = {}
+        for r in ctl:
+            by_type.setdefault(r[0], []).append(r)
+        # Split builders keep their kind and identity.
+        self.assertEqual(by_type["registration"], [
+            ["registration", "R.SetupWithManager", "a", "a/a.go", "12", "X", "end=Complete(r)", "exact"]])
+        self.assertEqual([(r[5], r[6]) for r in by_type["watch"]], [("X", "verb=For"), ("Y", "verb=Owns")])
+        self.assertEqual(by_type["webhook_registration"], [
+            ["webhook_registration", "SetupWebhook", "a", "a/a.go", "29", "X", "defaulter=D", "exact"]])
+        # Reconcilers are matched to registrations within their own package.
+        self.assertEqual(by_type["reconciler"], [
+            ["reconciler", "R", "a", "a/a.go", "9", "X", "registered_in=R.SetupWithManager", "exact"],
+            ["reconciler", "R", "b", "b/b.go", "5", "", "", "exact"],
+        ])
+        # A trailing comment on the kind line and a v1 List are both read.
+        self.assertEqual([r[1] for r in by_type["webhook_config"]], ["v.example.com"])
+        self.assertEqual([r[1] for r in by_type["admission_policy_binding"]], ["listed"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs POSIX permissions and a non-root user")
+    def test_unreadable_directory_is_unreviewed(self):
+        require_working_tool("go", "version")
+        root = self.dir / "op"
+        shutil.copytree(FIXTURE, root)
+        locked = root / "config" / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        res, _ = self.run_out(root)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("- config/locked: unreadable directory:", res.stdout)
+
+    def test_symlinked_directory_is_skipped(self):
+        require_working_tool("go", "version")
+        root = self.dir / "op"
+        shutil.copytree(FIXTURE, root)
+        try:
+            (root / "linked").symlink_to(root / "config", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create symlinks: {exc}")
+        res, out = self.run_out(root)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("- linked (symlink)\n", res.stdout)
+        self.assertEqual((out / "inventory.csv").read_text(encoding="utf-8"), EXPECTED["inventory.csv"])
 
     def test_rows_per_part_must_be_positive(self):
         res = run_script("operator", "inventory.py", "--root", FIXTURE, "--rows-per-part", "0")
@@ -194,6 +339,30 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(doc["spec"]["desc"], "")
         self.assertEqual(doc["spec"]["items"], [{"name": "one", "served": "true"}, "two"])
         self.assertIsNone(docs[1][2])
+
+    def test_unsupported_flow_yaml_is_rejected(self):
+        for doc in (
+            "spec: {failurePolicy: Fail}\n",
+            "spec:\n  validations: [{expression: x}]\n",
+            "spec: {\n  a: b }\n",
+            "a: &anchor x\n",
+            'a: "unterminated\n',
+        ):
+            with self.subTest(doc=doc):
+                self.assertIsNone(list(self.m.yaml_docs(doc))[0][2])
+        _, _, ok = list(self.m.yaml_docs('a: {}\nb: ["x, y", z]\n'))[0]
+        self.assertEqual(ok, {"a": {}, "b": ["x, y", "z"]})
+
+    def test_kind_hint_tolerates_comments_quotes_and_flow(self):
+        for line in (
+            "kind: ValidatingWebhookConfiguration # admission control",
+            'kind: "CustomResourceDefinition"',
+            '{"kind": "CustomResourceDefinition"}',
+            "- {kind: MutatingWebhookConfiguration}",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNotNone(self.m.KIND_HINT_RE.search(line))
+        self.assertIsNone(self.m.KIND_HINT_RE.search("kind: Deployment"))
 
     def test_split_args_respects_quotes(self):
         self.assertEqual(

@@ -36,24 +36,36 @@ CSV files (written to --out DIR; without --out only the summary is printed):
                        One row per +kubebuilder:rbac marker, values as written.
   finalizers.csv       value,usage,function,file,line,basis
                        AddFinalizer/RemoveFinalizer/ContainsFinalizer calls with
-                       the finalizer string resolved through constants
-                       (basis=unresolved when it cannot be), plus string
-                       constants whose name contains "finalizer"
+                       the finalizer string resolved lexically (a local that
+                       shadows a package-level name is not replaced by it):
+                       basis=exact when built from literals and consts,
+                       INFERENCE when it depends on a package-level var
+                       initializer (it may be reassigned), unresolved
+                       otherwise (value is then the expression). Plus string
+                       consts/vars whose name contains "finalizer"
                        (basis=INFERENCE: the name suggests a finalizer).
+                       Builder chains split across statements are followed
+                       through the variable that holds them.
 
 basis is "exact" unless stated otherwise. Paths are relative to --root with
 forward slashes; rows are sorted.
 
 The summary (stdout) gives totals, the skipped paths, and an
 UNREVIEWED/INACCESSIBLE list (files that did not parse, packages go list could
-not list, manifests in an unsupported YAML form such as Helm templates).
+not list, unreadable directories or files, and any YAML document mentioning
+one of the manifest kinds that is not plain block YAML: Helm templates, flow
+mappings, nested or multi-line flow, anchors, aliases, tags).
 
 Discovery skips hidden directories (names starting with "."; this covers .git
 and agent worktrees under .claude/), node_modules, vendor, target, dist, build
-and __pycache__, Go-ignored trees (testdata, names starting with "_"), any path
-component starting with "-", and every path matching an --exclude glob (fnmatch
-syntax, matched against the path relative to --root with forward slashes; "*"
-also matches "/").
+and __pycache__, Go-ignored directories (testdata, names starting with "_"),
+symlinks (not followed), any path component starting with "-", and every path
+matching an --exclude glob (fnmatch syntax, matched against the path relative
+to --root with forward slashes; "*" also matches "/").
+
+Every go command runs offline and pinned (GOPROXY=off GOSUMDB=off
+GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly, GONOPROXY/GONOSUMDB/
+GOPRIVATE cleared); the parser helper is built for the host with CGO_ENABLED=0.
 
 A CSV with more than --rows-per-part data rows (default 500, the audit's
 artifact limit) is written as <name>.part01.csv, <name>.part02.csv, ... each
@@ -151,7 +163,7 @@ type Loc struct {
 type Finalizer struct {
 	Dir, File, Func, Call, Expr, Value string
 	Line                               int
-	Resolved                           bool
+	Basis                              string // exact, INFERENCE or unresolved
 }
 
 type FileInfo struct {
@@ -237,10 +249,21 @@ func recvName(fd *ast.FuncDecl) string {
 	return text(t)
 }
 
+// Resolution levels, worst wins when values are combined.
+const (
+	exact      = 0 // built only from string literals and const declarations
+	inferred   = 1 // depends on a package-level var initializer (may be reassigned)
+	unresolved = 2 // anything else: locals, calls, other modules, shadowed names
+)
+
+var levelName = []string{"exact", "INFERENCE", "unresolved"}
+
 type constRef struct {
-	expr ast.Expr
-	file *ast.File
-	ip   string
+	expr    ast.Expr
+	file    *ast.File
+	ip      string
+	spec    *ast.ValueSpec
+	isConst bool
 }
 
 var (
@@ -265,38 +288,78 @@ func importsOf(f *ast.File) map[string]string {
 	return m
 }
 
-func constValue(e ast.Expr, f *ast.File, ip string, depth int) (string, bool) {
+func worst(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func fromRef(c constRef, depth int) (string, int) {
+	v, lvl := valueOf(c.expr, c.file, c.ip, depth+1)
+	if !c.isConst {
+		lvl = worst(lvl, inferred)
+	}
+	return v, lvl
+}
+
+// valueOf evaluates a string expression. Identifiers are resolved lexically:
+// the parser binds names declared in the same file (locals included) through
+// Ident.Obj, so a local declaration shadowing a package-level one is seen and
+// never replaced by the package-level value.
+func valueOf(e ast.Expr, f *ast.File, ip string, depth int) (string, int) {
 	if depth > 16 {
-		return "", false
+		return "", unresolved
 	}
 	switch x := e.(type) {
 	case *ast.BasicLit:
 		if x.Kind == token.STRING {
-			s, err := strconv.Unquote(x.Value)
-			return s, err == nil
+			if s, err := strconv.Unquote(x.Value); err == nil {
+				return s, exact
+			}
 		}
 	case *ast.ParenExpr:
-		return constValue(x.X, f, ip, depth+1)
+		return valueOf(x.X, f, ip, depth+1)
 	case *ast.BinaryExpr:
 		if x.Op == token.ADD {
-			a, ok1 := constValue(x.X, f, ip, depth+1)
-			b, ok2 := constValue(x.Y, f, ip, depth+1)
-			return a + b, ok1 && ok2
+			a, la := valueOf(x.X, f, ip, depth+1)
+			b, lb := valueOf(x.Y, f, ip, depth+1)
+			return a + b, worst(la, lb)
 		}
 	case *ast.Ident:
+		if x.Obj != nil {
+			vs, ok := x.Obj.Decl.(*ast.ValueSpec)
+			if !ok {
+				return "", unresolved // :=, parameter, range variable, ...
+			}
+			if c, ok := consts[ip][x.Name]; ok && c.spec == vs {
+				return fromRef(c, depth)
+			}
+			// A declaration local to the function: only a const is exact.
+			if x.Obj.Kind != ast.Con {
+				return "", unresolved
+			}
+			for i, n := range vs.Names {
+				if n.Name == x.Name && i < len(vs.Values) {
+					return valueOf(vs.Values[i], f, ip, depth+1)
+				}
+			}
+			return "", unresolved
+		}
+		// Not bound in this file: a package-level name from another file.
 		if c, ok := consts[ip][x.Name]; ok {
-			return constValue(c.expr, c.file, c.ip, depth+1)
+			return fromRef(c, depth)
 		}
 	case *ast.SelectorExpr:
-		if id, ok := x.X.(*ast.Ident); ok {
+		if id, ok := x.X.(*ast.Ident); ok && id.Obj == nil {
 			if p, ok := importsOf(f)[id.Name]; ok {
 				if c, ok := consts[p][x.Sel.Name]; ok {
-					return constValue(c.expr, c.file, c.ip, depth+1)
+					return fromRef(c, depth)
 				}
 			}
 		}
 	}
-	return "", false
+	return "", unresolved
 }
 
 var builderRoots = map[string]string{
@@ -341,7 +404,7 @@ func main() {
 					vs := s.(*ast.ValueSpec)
 					for i, n := range vs.Names {
 						if i < len(vs.Values) {
-							consts[p.ImportPath][n.Name] = constRef{vs.Values[i], f, p.ImportPath}
+							consts[p.ImportPath][n.Name] = constRef{vs.Values[i], f, p.ImportPath, vs, g.Tok == token.CONST}
 						}
 					}
 				}
@@ -378,8 +441,8 @@ func main() {
 							if i >= len(vs.Values) || !strings.Contains(strings.ToLower(n.Name), "finalizer") {
 								continue
 							}
-							if v, ok := constValue(vs.Values[i], f, ip, 0); ok {
-								out.Consts = append(out.Consts, Loc{Dir: dir, File: rel, Line: line(n.Pos()), Func: n.Name, Text: v})
+							if v, lvl := valueOf(vs.Values[i], f, ip, 0); lvl != unresolved {
+								out.Consts = append(out.Consts, Loc{Dir: dir, File: rel, Line: line(n.Pos()), Func: x.Tok.String() + " " + n.Name, Text: v})
 							}
 						}
 					}
@@ -434,87 +497,97 @@ func main() {
 					continue
 				}
 				seen := map[*ast.CallExpr]bool{}
-				vars := map[string]bool{}
-				var rooted func(e ast.Expr) (string, []*ast.CallExpr)
-				// rooted reports whether e is a builder chain and returns its
-				// root and method calls, outermost first.
-				rooted = func(e ast.Expr) (string, []*ast.CallExpr) {
-					call, ok := e.(*ast.CallExpr)
-					if !ok {
-						return "", nil
+				// Builder variables, keyed by the parser's object for the
+				// variable (its identity), mapped to the chain they hold.
+				vars := map[any]int{}
+				varKey := func(id *ast.Ident) any {
+					if id.Obj != nil {
+						return id.Obj
 					}
-					var calls []*ast.CallExpr
-					for {
+					return id.Name
+				}
+				// chain records e if it is a builder chain: a call chain
+				// rooted at NewControllerManagedBy/NewWebhookManagedBy (a new
+				// chain), or at a variable holding one (its calls continue
+				// that chain). It returns the chain index.
+				chain := func(e ast.Expr) (int, bool) {
+					call, ok := e.(*ast.CallExpr)
+					if !ok || seen[call] {
+						return 0, false
+					}
+					top := call
+					var calls []*ast.CallExpr // outermost first
+					idx := -1
+					for idx < 0 {
 						switch fun := call.Fun.(type) {
 						case *ast.SelectorExpr:
 							if _, ok := builderRoots[fun.Sel.Name]; ok {
-								return fun.Sel.Name, calls
+								seen[call] = true
+								out.Chains = append(out.Chains, Chain{Dir: dir, File: rel, Func: fn, Root: fun.Sel.Name, Line: line(top.Pos())})
+								idx = len(out.Chains) - 1
+								continue
 							}
 							if inner, ok := fun.X.(*ast.CallExpr); ok {
 								calls = append(calls, call)
 								call = inner
 								continue
 							}
-							if id, ok := fun.X.(*ast.Ident); ok && vars[id.Name] {
-								return "var:" + id.Name, append(calls, call)
+							if id, ok := fun.X.(*ast.Ident); ok {
+								if i, ok := vars[varKey(id)]; ok {
+									calls = append(calls, call)
+									idx = i
+									continue
+								}
 							}
-							return "", nil
+							return 0, false
 						case *ast.Ident:
 							if _, ok := builderRoots[fun.Name]; ok {
-								return fun.Name, calls
+								seen[call] = true
+								out.Chains = append(out.Chains, Chain{Dir: dir, File: rel, Func: fn, Root: fun.Name, Line: line(top.Pos())})
+								idx = len(out.Chains) - 1
+								continue
 							}
-							return "", nil
+							return 0, false
 						default:
-							return "", nil
+							return 0, false
 						}
 					}
+					for i := len(calls) - 1; i >= 0; i-- {
+						c := calls[i]
+						seen[c] = true
+						sel := c.Fun.(*ast.SelectorExpr)
+						cl := Call{Name: sel.Sel.Name, Line: line(sel.Sel.Pos())}
+						for j, a := range c.Args {
+							cl.Args = append(cl.Args, text(a))
+							if j == 0 {
+								cl.Target = typeText(a)
+							}
+						}
+						out.Chains[idx].Calls = append(out.Chains[idx].Calls, cl)
+					}
+					return idx, true
 				}
 				ast.Inspect(x.Body, func(n ast.Node) bool {
 					switch n := n.(type) {
 					case *ast.AssignStmt:
 						for i, r := range n.Rhs {
-							if root, _ := rooted(r); root != "" && i < len(n.Lhs) {
+							if idx, ok := chain(r); ok && i < len(n.Lhs) {
 								if id, ok := n.Lhs[i].(*ast.Ident); ok {
-									vars[id.Name] = true
+									vars[varKey(id)] = idx
 								}
 							}
 						}
 					case *ast.ValueSpec:
 						for i, r := range n.Values {
-							if root, _ := rooted(r); root != "" && i < len(n.Names) {
-								vars[n.Names[i].Name] = true
+							if idx, ok := chain(r); ok && i < len(n.Names) {
+								vars[varKey(n.Names[i])] = idx
 							}
 						}
 					case *ast.CallExpr:
 						if seen[n] {
 							return true
 						}
-						if root, calls := rooted(n); root != "" {
-							// Mark the whole chain, root call included, so
-							// inner calls are not reported as chains again.
-							for c := n; c != nil; {
-								seen[c] = true
-								sel, ok := c.Fun.(*ast.SelectorExpr)
-								if !ok {
-									break
-								}
-								c, _ = sel.X.(*ast.CallExpr)
-							}
-							ch := Chain{Dir: dir, File: rel, Func: fn, Root: root, Line: line(n.Pos())}
-							for i := len(calls) - 1; i >= 0; i-- {
-								c := calls[i]
-								seen[c] = true
-								sel := c.Fun.(*ast.SelectorExpr)
-								call := Call{Name: sel.Sel.Name, Line: line(sel.Sel.Pos())}
-								for j, a := range c.Args {
-									call.Args = append(call.Args, text(a))
-									if j == 0 {
-										call.Target = typeText(a)
-									}
-								}
-								ch.Calls = append(ch.Calls, call)
-							}
-							out.Chains = append(out.Chains, ch)
+						if _, ok := chain(n); ok {
 							return true
 						}
 						sel, ok := n.Fun.(*ast.SelectorExpr)
@@ -560,8 +633,8 @@ func main() {
 							if len(n.Args) < 2 {
 								return true
 							}
-							v, ok := constValue(n.Args[1], f, ip, 0)
-							out.Finalizers = append(out.Finalizers, Finalizer{Dir: dir, File: rel, Func: fn, Call: sel.Sel.Name, Expr: text(n.Args[1]), Value: v, Line: line(n.Pos()), Resolved: ok})
+							v, lvl := valueOf(n.Args[1], f, ip, 0)
+							out.Finalizers = append(out.Finalizers, Finalizer{Dir: dir, File: rel, Func: fn, Call: sel.Sel.Name, Expr: text(n.Args[1]), Value: v, Line: line(n.Pos()), Basis: levelName[lvl]})
 						}
 					}
 					return true
@@ -583,8 +656,11 @@ MANIFEST_KINDS = {
     "ValidatingWebhookConfiguration": "webhook_config",
     "MutatingWebhookConfiguration": "webhook_config",
 }
-MANIFEST_KIND_RE = re.compile(
-    r"^kind:\s*[\"']?(" + "|".join(MANIFEST_KINDS) + r")[\"']?\s*$", re.M
+# Conservative: any `kind: <relevant kind>` in block or flow style, quoted or
+# not, with or without a trailing comment. A document it matches is either
+# parsed (and its real top-level kind used) or reported as UNREVIEWED.
+KIND_HINT_RE = re.compile(
+    r"""["']?\bkind["']?\s*:\s*["']?(""" + "|".join(MANIFEST_KINDS) + r")\b"
 )
 SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
 ROWS_PER_PART = 500  # audit.md: chunk artifacts to 500 rows per file part
@@ -608,12 +684,17 @@ class Failure(Exception):
 # Go side
 
 
+GO_ENV = {
+    # Offline and pinned to the installed toolchain: nothing is downloaded.
+    "GOPROXY": "off", "GOSUMDB": "off", "GONOPROXY": "", "GONOSUMDB": "", "GOPRIVATE": "",
+    "GOTOOLCHAIN": "local", "GOWORK": "off",
+    # Overrides any user GOFLAGS (e.g. -mod=mod) so go.mod/go.sum are never rewritten.
+    "GOFLAGS": "-mod=readonly",
+}
+
+
 def go_env():
-    # Never download modules or toolchains, and never let a user GOFLAGS
-    # (e.g. -mod=mod) rewrite go.mod.
-    env = dict(os.environ, GOPROXY="off", GOTOOLCHAIN="local", GOFLAGS="-mod=readonly")
-    env.pop("GOWORK", None)
-    return env
+    return dict(os.environ, **GO_ENV)
 
 
 def go_list(go, root):
@@ -643,8 +724,15 @@ def run_helper(go, root, packages):
         Path(tmp, "go.mod").write_text("module inventoryhelper\n\ngo 1.21\n", encoding="utf-8")
         Path(tmp, "main.go").write_text(HELPER_GO, encoding="utf-8")
         env = go_env()
-        env["GOFLAGS"] = ""
-        env["GOWORK"] = "off"
+        # Build the helper for the host, whatever GOOS/GOARCH the user exported.
+        host = subprocess.run(
+            [go, "env", "GOHOSTOS", "GOHOSTARCH"], cwd=tmp, env=env,
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        hostos, _, hostarch = host.stdout.strip().partition("\n")
+        if host.returncode != 0 or not hostos or not hostarch:
+            raise Failure("go env GOHOSTOS GOHOSTARCH failed: " + host.stderr.strip())
+        env.update(GOOS=hostos.strip(), GOARCH=hostarch.strip(), CGO_ENABLED="0")
         res = subprocess.run(
             [go, "run", "."], cwd=tmp, env=env, input=payload,
             capture_output=True, text=True, encoding="utf-8",
@@ -679,24 +767,61 @@ def _strip_comment(s):
     return s
 
 
+def _split_flow(inner):
+    """Split a one-line flow sequence body on commas outside quotes."""
+    parts, cur, q = [], [], None
+    for ch in inner:
+        if q:
+            if ch == q:
+                q = None
+        elif ch in "'\"":
+            q = ch
+        elif ch == ",":
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
 def _scalar(v):
+    """A scalar, a one-line flow sequence of scalars, or {}. Anything else
+    (flow mappings, nested or multi-line flow, anchors, aliases, tags, broken
+    quoting) raises YamlError so the document is reported, not misread."""
     v = _strip_comment(v).strip()
     if not v:
         return None
     if v[0] in "|>":
         return ""  # block scalar; its lines are skipped as continuation
+    if v[0] in "&*!":
+        raise YamlError("anchor, alias or tag: " + v)
     if v[0] == '"':
         try:
-            return json.loads(v)
+            out = json.loads(v)
         except ValueError:
-            return v.strip('"')
+            raise YamlError("double-quoted scalar: " + v) from None
+        if not isinstance(out, str):
+            raise YamlError(v)
+        return out
     if v[0] == "'":
+        if len(v) < 2 or not v.endswith("'"):
+            raise YamlError("single-quoted scalar: " + v)
         return v[1:-1].replace("''", "'")
-    if v[0] == "[" and v.endswith("]"):
+    if v[0] == "[":
         inner = v[1:-1].strip()
-        return [_scalar(x) for x in inner.split(",")] if inner else []
-    if v[0] == "{" and v.endswith("}"):
-        return {} if not v[1:-1].strip() else v
+        if not v.endswith("]") or any(ch in inner for ch in "[]{}"):
+            raise YamlError("flow sequence: " + v)
+        if not inner:
+            return []
+        items = [x.strip() for x in _split_flow(inner)]
+        if any(not x for x in items):
+            raise YamlError("flow sequence: " + v)
+        return [_scalar(x) for x in items]
+    if v[0] == "{":
+        if v.endswith("}") and not v[1:-1].strip():
+            return {}
+        raise YamlError("flow mapping: " + v)
     return v
 
 
@@ -927,18 +1052,20 @@ class Skips:
         self.excludes = list(excludes)
         self.skipped = {}
 
-    def why(self, relpath):
+    def why(self, relpath, is_dir=True):
         if relpath in ("", "."):
             return None
         parts = relpath.split("/")
         for i, part in enumerate(parts):
             prefix = "/".join(parts[: i + 1])
-            if part.startswith("."):
-                return prefix, "hidden"
-            if part in SKIP_DIRS:
-                return prefix, "default skip"
-            if part.startswith("_"):
-                return prefix, "Go-ignored ('_' prefix)"
+            # Hidden, vendored/build and Go-ignored names apply to directories.
+            if is_dir or i < len(parts) - 1:
+                if part.startswith("."):
+                    return prefix, "hidden"
+                if part in SKIP_DIRS:
+                    return prefix, "default skip"
+                if part.startswith("_"):
+                    return prefix, "Go-ignored ('_' prefix)"
             if part.startswith("-"):
                 return prefix, "name starts with '-'"
             glob = next((g for g in self.excludes if fnmatch.fnmatchcase(prefix, g)), None)
@@ -946,8 +1073,8 @@ class Skips:
                 return prefix, f"--exclude {glob}"
         return None
 
-    def skip(self, relpath):
-        r = self.why(relpath)
+    def skip(self, relpath, is_dir=True):
+        r = self.why(relpath, is_dir)
         if r:
             self.skipped[r[0]] = r[1]
         return r is not None
@@ -967,7 +1094,7 @@ def collect(root, go, skips):
                 (Path(d) / f).as_posix() if d != "." else f
                 for f in p.get("GoFiles", []) + p.get("CgoFiles", []) + p.get("IgnoredGoFiles", [])
             )
-            if not skips.skip(path)
+            if not skips.skip(path, is_dir=False)
         )
         tests = len(p.get("TestGoFiles", [])) + len(p.get("XTestGoFiles", []))
         pkg_meta[d] = {"import_path": p.get("ImportPath", ""), "name": p.get("Name", ""), "files": files, "tests": tests}
@@ -985,29 +1112,46 @@ def collect(root, go, skips):
 
 def scan_manifests(root, unreviewed, skips):
     docs = []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def walk_error(err):
+        where = rel(root, err.filename) if err.filename else "."
+        unreviewed.append((where, f"unreadable directory: {err.strerror or err.__class__.__name__}"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         base = rel(root, dirpath)
         join = (lambda n: n) if base == "." else (lambda n: f"{base}/{n}")
-        dirnames[:] = sorted(d for d in dirnames if not skips.skip(join(d)))
+        keep = []
+        for d in sorted(dirnames):
+            if Path(dirpath, d).is_symlink():
+                skips.skipped[join(d)] = "symlink"
+            elif not skips.skip(join(d)):
+                keep.append(d)
+        dirnames[:] = keep
         for fn in sorted(filenames):
-            if not fn.endswith((".yaml", ".yml")) or skips.skip(join(fn)):
+            if not fn.endswith((".yaml", ".yml")) or skips.skip(join(fn), is_dir=False):
                 continue
             path = Path(dirpath, fn)
+            if path.is_symlink():
+                skips.skipped[join(fn)] = "symlink"
+                continue
             try:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as e:
-                unreviewed.append((rel(root, path), f"unreadable: {e.__class__.__name__}"))
+                unreviewed.append((join(fn), f"unreadable: {e.__class__.__name__}"))
                 continue
-            if not MANIFEST_KIND_RE.search(text):
+            if not KIND_HINT_RE.search(text):
                 continue
             for line, body, doc in yaml_docs(text):
-                if not MANIFEST_KIND_RE.search(body):
+                if not KIND_HINT_RE.search(body):
                     continue
                 if doc is None or not isinstance(doc, dict):
-                    unreviewed.append((f"{rel(root, path)}:{line}", "manifest not in plain block YAML (template or flow style)"))
+                    unreviewed.append((f"{join(fn)}:{line}", "manifest not in plain block YAML (template, flow style, anchors)"))
                     continue
-                if doc.get("kind") in MANIFEST_KINDS:
-                    docs.append((rel(root, path), line, doc))
+                # The parsed top-level kind decides; a v1 List carries items.
+                items = doc.get("items") if doc.get("kind") == "List" else [doc]
+                for item in items if isinstance(items, list) else []:
+                    if isinstance(item, dict) and item.get("kind") in MANIFEST_KINDS:
+                        docs.append((join(fn), line, item))
     return docs
 
 
@@ -1097,17 +1241,20 @@ def build(root, go, skips):
     # Controllers.
     ctl = []
     chains = facts.get("Chains", [])
+    # A reconciler's registration is a controller chain in its own
+    # SetupWithManager, in the same package: key by (package dir, receiver).
     for_target = {}
     for c in chains:
         if c["Root"] in ("NewControllerManagedBy", "ControllerManagedBy"):
             fr = next((x["Target"] for x in c["Calls"] if x["Name"] == "For"), "")
-            for_target.setdefault(c["Func"].split(".")[0], fr)
+            for_target.setdefault((c["Dir"], c["Func"]), fr)
     for (d, recv), ms in sorted(methods.items()):
         if "Reconcile" in ms:
             m = ms["Reconcile"]
             role(d, "controller")
-            reg = f"{recv}.SetupWithManager" if any(c["Func"] == f"{recv}.SetupWithManager" for c in chains) else ""
-            ctl.append(["reconciler", recv, d, m["File"], m["Line"], for_target.get(recv, ""), kv([("registered_in", reg)]), "exact"])
+            setup = f"{recv}.SetupWithManager"
+            reg = setup if (d, setup) in for_target else ""
+            ctl.append(["reconciler", recv, d, m["File"], m["Line"], for_target.get((d, setup), ""), kv([("registered_in", reg)]), "exact"])
         for wm in WEBHOOK_METHODS:
             if wm in ms:
                 role(d, "webhook")
@@ -1123,11 +1270,10 @@ def build(root, go, skips):
                         kv([(x["Name"][4:].lower(), x["Target"]) for x in calls if x["Name"] in ("WithDefaulter", "WithValidator")]), "exact"])
             continue
         role(d, "controller")
-        if not c["Root"].startswith("var:"):
-            named = next((x["Args"][0] for x in calls if x["Name"] == "Named" and x["Args"]), None)
-            opts = next((x["Args"][0] for x in calls if x["Name"] == "WithOptions" and x["Args"]), None)
-            end = next((f"{x['Name']}({', '.join(x['Args'])})" for x in calls if x["Name"] in ("Complete", "Build")), None)
-            ctl.append(["registration", c["Func"], d, c["File"], c["Line"], target, kv([("named", named), ("options", opts), ("end", end)]), "exact"])
+        named = next((x["Args"][0] for x in calls if x["Name"] == "Named" and x["Args"]), None)
+        opts = next((x["Args"][0] for x in calls if x["Name"] == "WithOptions" and x["Args"]), None)
+        end = next((f"{x['Name']}({', '.join(x['Args'])})" for x in calls if x["Name"] in ("Complete", "Build")), None)
+        ctl.append(["registration", c["Func"], d, c["File"], c["Line"], target, kv([("named", named), ("options", opts), ("end", end)]), "exact"])
         for x in calls:
             if x["Name"] in WATCH_CALLS:
                 ctl.append(["watch", c["Func"], d, c["File"], x["Line"], x["Target"],
@@ -1176,9 +1322,10 @@ def build(root, go, skips):
 
     fin = []
     for f in facts.get("Finalizers", []):
-        fin.append([f["Value"] if f["Resolved"] else f["Expr"], f["Call"], f["Func"], f["File"], f["Line"], "exact" if f["Resolved"] else "unresolved"])
+        resolved = f["Basis"] != "unresolved"
+        fin.append([f["Value"] if resolved else f["Expr"], f["Call"], f["Func"], f["File"], f["Line"], f["Basis"]])
     for c in facts.get("Consts", []):
-        fin.append([c["Text"], "const " + c["Func"], "", c["File"], c["Line"], "INFERENCE"])
+        fin.append([c["Text"], c["Func"], "", c["File"], c["Line"], "INFERENCE"])
 
     # inventory.csv
     gen = {}
@@ -1255,6 +1402,7 @@ def summary(root, tables, unreviewed, skipped):
         v = r[6].split(";")[0].split("=", 1)[1]
         verbs[v] = verbs.get(v, 0) + 1
     fin = tables["finalizers.csv"]
+    calls = [r for r in fin if not r[1].startswith(("const ", "var "))]
     lines = [
         f"operator inventory: {root.as_posix()}",
         f"packages: {len(pk)} (api {rcount('api')}, controller {rcount('controller')}, webhook {rcount('webhook')}, "
@@ -1270,9 +1418,10 @@ def summary(root, tables, unreviewed, skipped):
         f"webhook registrations {ctl('webhook_registration')}, webhook configs {ctl('webhook_config')}, "
         f"policies {ctl('admission_policy')}, policy bindings {ctl('admission_policy_binding')}",
         f"rbac markers: {len(tables['rbac.csv'])}",
-        f"finalizers: {len({r[0] for r in fin if r[5] == 'exact'})} distinct resolved values, "
-        f"{sum(1 for r in fin if r[5] != 'INFERENCE')} call sites ({sum(1 for r in fin if r[5] == 'unresolved')} unresolved), "
-        f"{sum(1 for r in fin if r[5] == 'INFERENCE')} finalizer-named constants (INFERENCE)",
+        f"finalizers: {len({r[0] for r in calls if r[5] == 'exact'})} distinct exact values, "
+        f"{len(calls)} call sites ({sum(1 for r in calls if r[5] == 'INFERENCE')} INFERENCE, "
+        f"{sum(1 for r in calls if r[5] == 'unresolved')} unresolved), "
+        f"{len(fin) - len(calls)} finalizer-named declarations (INFERENCE)",
         f"skipped: {len(skipped)}",
     ]
     lines += [f"- {p} ({why})" for p, why in sorted(skipped.items())]
