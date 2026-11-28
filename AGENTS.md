@@ -10,9 +10,9 @@ The installer source is in `cmd/rillan-skills/` with shared logic in `internal/d
 
 The build runner is [Task](https://taskfile.dev). Dev/build tools (Task itself,
 golangci-lint, goimports, staticcheck, govulncheck, goreleaser) are tracked as
-`go tool` directives in `go.mod` — no separate installs are needed, and `go 1.24+`
-(already satisfied) bootstraps everything. The Taskfile and CI invoke them with
-`go tool <name>`; if `task` is not on your PATH, run `go tool task <name>`. Run from
+`go tool` directives in `go.mod` — no separate installs are needed, and `go 1.27.4+`
+(the `go` directive in `go.mod`; older toolchains auto-download it) bootstraps
+everything. The Taskfile and CI invoke them with `go tool <name>`; if `task` is not on your PATH, run `go tool task <name>`. Run from
 the repository root:
 
 - `task build` — build the `rillan-skills` binary into `bin/`.
