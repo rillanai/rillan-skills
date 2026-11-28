@@ -34,7 +34,8 @@ class InventoryBasic(unittest.TestCase):
         dl = cls.root / "envs" / "prod" / ".terraform" / "modules" / "vpc"
         dl.mkdir(parents=True)
         (dl / "main.tf").write_text('resource "aws_vpc" "downloaded" {}\n', encoding="utf-8")
-        for extra in (".claude/worktrees/copy/envs/prod", "node_modules/pkg"):
+        for extra in (".claude/worktrees/copy/envs/prod", "node_modules/pkg", "modules/testdata/case",
+                      "_archive/old"):
             d = cls.root / extra
             d.mkdir(parents=True)
             (d / "main.tf").write_text('resource "aws_vpc" "copy" {}\n', encoding="utf-8")
@@ -62,8 +63,8 @@ class InventoryBasic(unittest.TestCase):
         self.assertIn("module calls: 2 (local=1, public_registry=1); remote calls without a pin: 0", s)
         self.assertIn("module call cycles: none", s)
         self.assertIn("UNREVIEWED (name starts with '-', not read): 1: -evil/", s)
-        self.assertIn("skipped by default (hidden, vendored or build dirs): 3: "
-                      ".claude/, envs/prod/.terraform/, node_modules/", s)
+        self.assertIn("skipped by default (hidden, vendored, build or Go-ignored dirs): 5: "
+                      ".claude/, _archive/, envs/prod/.terraform/, modules/testdata/, node_modules/", s)
         self.assertIn("unparsed files: 0", s)
 
     def test_files_skip_terraform_dir_and_dash_paths(self):
@@ -71,6 +72,7 @@ class InventoryBasic(unittest.TestCase):
             ["path", "kind"],
             ["-evil/", "skipped:dash"],
             [".claude/", "skipped:default"],
+            ["_archive/", "skipped:default"],
             ["envs/prod/.terraform.lock.hcl", "lock"],
             ["envs/prod/.terraform/", "skipped:default"],
             ["envs/prod/main.tf", "tf"],
@@ -78,6 +80,7 @@ class InventoryBasic(unittest.TestCase):
             ["envs/prod/prod.tfvars", "tfvars"],
             ["envs/prod/variables.tf", "tf"],
             ["modules/network/main.tf", "tf"],
+            ["modules/testdata/", "skipped:default"],
             ["node_modules/", "skipped:default"],
         ])
 
@@ -244,6 +247,31 @@ class InventoryEdgeCases(unittest.TestCase):
             ["live/main.tf", "tf"],
             ["live/scratch.tf", "skipped:exclude"],
         ])
+
+    def test_large_csv_is_chunked_and_stale_outputs_replaced(self):
+        body = "".join(f'resource "null_resource" "r{i:03d}" {{}}\n' for i in range(501))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name) / "out"
+        out.mkdir()
+        (out / "resource_index.csv").write_text("stale\n", encoding="utf-8")
+        (out / "resource_index.part03.csv").write_text("stale\n", encoding="utf-8")
+        (out / "resource_index.part01.csv.bak").write_text("keep\n", encoding="utf-8")
+        root = Path(tmp.name) / "repo"
+        root.mkdir()
+        (root / "main.tf").write_text(body, encoding="utf-8")
+        res = run_script("terraform", "inventory.py", "--root", root, "--out", out)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(f.name for f in out.glob("resource_index*")), [
+            "resource_index.part01.csv", "resource_index.part01.csv.bak", "resource_index.part02.csv",
+        ])
+        p1 = read_csv(out / "resource_index.part01.csv")
+        p2 = read_csv(out / "resource_index.part02.csv")
+        self.assertEqual((len(p1), len(p2)), (501, 2))
+        self.assertEqual(p1[0], p2[0])
+        self.assertEqual((p1[1][1], p2[1][1]), ("r000", "r500"))
+        self.assertEqual(len(read_csv(out / "blocks.part02.csv")), 2)
+        self.assertIn("resource_index.part01.csv, resource_index.part02.csv", res.stdout)
 
     def test_cycle_is_reported(self):
         res, _ = self.inventory({

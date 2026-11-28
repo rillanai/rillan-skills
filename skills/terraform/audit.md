@@ -79,9 +79,10 @@ It prints totals and writes CSVs: `files`, `modules` (root/child role, basis, an
 attributes), `module_calls` (call graph, source type, pin), and `errors`. Treat
 its output as source evidence, verify `INFERENCE` rows, and list unparsed or
 skipped files under `UNREVIEWED/INACCESSIBLE`. It skips hidden directories (so
-read `.github/` and other CI configuration yourself) and vendored or build
-trees. `--validate` adds a read-only `terraform fmt -check`. If the script cannot run, build the same inventory by
-reading every `.tf` file and the lock files directly.
+read `.github/` and other CI configuration yourself), vendored, build, and
+Go-ignored trees. `--validate` adds a read-only `terraform fmt -check`. If the
+script cannot run, build the same inventory by reading every `.tf` file and the
+lock files directly.
 
 Produce a concise, directory-grouped inventory:
 

@@ -42,8 +42,10 @@ Writes a summary to stdout. With --out DIR it also writes these CSVs:
   errors.csv        file,line,message  (files that could not be parsed)
   fmt_check.csv     path  (only with --validate: files `fmt -check` flags)
 
-An existing --out is reused: the files above are replaced (fmt_check.csv is
-removed when --validate is not given) and nothing else there is touched.
+A CSV with more than 500 rows is split into `<name>.partNN.csv` chunks
+(part01, part02, ...), each with the header. An existing --out is reused: the
+files above and their chunks are replaced (fmt_check is removed when
+--validate is not given) and nothing else there is touched.
 
 resource_index.csv has one row per block per module address it is reachable
 at (a child module called twice yields two rows); module_path is `root` for
@@ -53,7 +55,8 @@ block declared in the same module directory.
 
 Discovery skips hidden directories (any name starting with `.`, which covers
 .git, .terraform and agent worktrees under .claude/), node_modules, vendor,
-target, dist, build and __pycache__, every path matching an --exclude glob, and
+target, dist, build and __pycache__, Go's ignored trees (testdata and names
+starting with `_`), every path matching an --exclude glob, and
 names starting with `-` (a name like that could be taken for a tool flag).
 Hidden files such as .terraform.lock.hcl are still read. Skipped paths are
 listed in files.csv and summarized on stdout.
@@ -80,7 +83,7 @@ from pathlib import Path
 
 # Default discovery skips (AGENTS.md): hidden directories plus vendored and
 # build trees.
-SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__"}
+SKIP_DIRS = {"node_modules", "vendor", "target", "dist", "build", "__pycache__", "testdata"}
 IDENT_START = re.compile(r"[A-Za-z_]")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
@@ -525,7 +528,7 @@ def walk(root, skip, excludes):
             r = rel(d / x, root)
             if (d / x).resolve() in skip:
                 skipped.append((r + "/", "out"))
-            elif x.startswith(".") or x in SKIP_DIRS:
+            elif x.startswith((".", "_")) or x in SKIP_DIRS:
                 skipped.append((r + "/", "default"))
             elif excluded(r):
                 skipped.append((r + "/", "exclude"))
@@ -880,11 +883,35 @@ def brief(items, where, limit=10):
     return head + (f", ... (+{len(items) - limit} more; see {where})" if len(items) > limit else "")
 
 
+MAX_ROWS = 500  # AGENTS.md / audit.md artifact row limit
+
+
+def clear_csv(out, name):
+    """Remove this script's own `name` output and its `.partNN` chunks."""
+    stem = name[: -len(".csv")]
+    part = re.compile(re.escape(stem) + r"\.part\d{2,}\.csv")
+    for f in out.iterdir():
+        if f.is_file() and (f.name == name or part.fullmatch(f.name)):
+            f.unlink()
+
+
 def write_csv(out, name, header, rows):
-    with open(out / name, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh, lineterminator="\n")
-        w.writerow(header)
-        w.writerows(rows)
+    """Write `name`, or `<stem>.partNN.csv` chunks of at most MAX_ROWS rows
+    (each with the header) when there are more. Returns the files written."""
+    rows = list(rows)
+    clear_csv(out, name)
+    if len(rows) <= MAX_ROWS:
+        chunks = [(name, rows)]
+    else:
+        stem = name[: -len(".csv")]
+        chunks = [(f"{stem}.part{i // MAX_ROWS + 1:02d}.csv", rows[i : i + MAX_ROWS])
+                  for i in range(0, len(rows), MAX_ROWS)]
+    for fname, chunk in chunks:
+        with open(out / fname, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh, lineterminator="\n")
+            w.writerow(header)
+            w.writerows(chunk)
+    return [fname for fname, _ in chunks]
 
 
 def main(argv=None):
@@ -900,8 +927,8 @@ def main(argv=None):
                     help="also run `terraform fmt -check -recursive` (read-only); exit 3 if no terraform/tofu")
     ap.add_argument("--exclude", metavar="GLOB", action="append", default=[],
                     help="skip paths matching GLOB, relative to --root (e.g. 'examples/*'); repeatable. "
-                         "Hidden directories and node_modules, vendor, target, dist, build and "
-                         "__pycache__ are always skipped")
+                         "Hidden and `_`-prefixed directories and node_modules, vendor, target, "
+                         "dist, build, __pycache__ and testdata are always skipped")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -1027,7 +1054,7 @@ def main(argv=None):
     by_reason = defaultdict(list)
     for p, why in skipped:
         by_reason[why].append(p)
-    for why, label in (("default", "skipped by default (hidden, vendored or build dirs)"),
+    for why, label in (("default", "skipped by default (hidden, vendored, build or Go-ignored dirs)"),
                        ("exclude", "skipped by --exclude"),
                        ("dash", "UNREVIEWED (name starts with '-', not read)")):
         if by_reason[why]:
@@ -1045,40 +1072,38 @@ def main(argv=None):
 
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
-        write_csv(out, "files.csv", ["path", "kind"],
+        written = []
+        written += write_csv(out, "files.csv", ["path", "kind"],
                   sorted(file_rows + [(p, f"skipped:{why}") for p, why in skipped if why != "out"]))
-        write_csv(out, "modules.csv", ["dir", "role", "role_basis", "role_confidence", "addresses", "callers",
+        written += write_csv(out, "modules.csv", ["dir", "role", "role_basis", "role_confidence", "addresses", "callers",
                                        "backend", "required_version", "lock_file", "tf_files", "resources",
                                        "data_sources", "module_calls", "variables", "outputs", "locals",
                                        "provider_configs", "moved", "import", "removed"], module_rows)
-        write_csv(out, "backends.csv", ["dir", "type", "file", "line", "settings"], sorted(backend_rows))
-        write_csv(out, "providers.csv", ["dir", "kind", "name", "source", "constraint", "alias", "locked_version",
+        written += write_csv(out, "backends.csv", ["dir", "type", "file", "line", "settings"], sorted(backend_rows))
+        written += write_csv(out, "providers.csv", ["dir", "kind", "name", "source", "constraint", "alias", "locked_version",
                                          "file", "line"],
                   sorted(provider_rows, key=lambda r: (r[0], r[1], r[2], r[3], r[5], r[7], r[8])))
-        write_csv(out, "blocks.csv", ["dir", "file", "line", "block", "type", "name", "details"],
+        written += write_csv(out, "blocks.csv", ["dir", "file", "line", "block", "type", "name", "details"],
                   sorted(block_rows, key=lambda r: (r[0], r[1], r[2])))
-        write_csv(out, "module_calls.csv", ["caller_dir", "name", "source", "source_type", "version", "pin",
+        written += write_csv(out, "module_calls.csv", ["caller_dir", "name", "source", "source_type", "version", "pin",
                                             "resolved_dir", "count_or_for_each", "file", "line"],
                   sorted(call_rows, key=lambda r: (r[0], r[1], r[8], r[9])))
-        write_csv(out, "resource_index.csv", ["resource_type", "logical_name", "module_path", "provider",
+        written += write_csv(out, "resource_index.csv", ["resource_type", "logical_name", "module_path", "provider",
                                               "count_or_for_each", "lifecycle_rules", "dependencies_top", "root_module",
                                               "file", "line"],
                   resource_index)
-        write_csv(out, "module_index.csv", ["module", "path", "source", "source_type", "version", "inputs",
+        written += write_csv(out, "module_index.csv", ["module", "path", "source", "source_type", "version", "inputs",
                                             "outputs", "resources_managed", "purpose", "root_module", "file",
                                             "line"],
                   module_index)
-        write_csv(out, "errors.csv", ["file", "line", "message"], sorted(errors))
-        names = ["files", "modules", "backends", "providers", "blocks", "module_calls", "resource_index",
-                 "module_index", "errors"]
+        written += write_csv(out, "errors.csv", ["file", "line", "message"], sorted(errors))
         if fmt_paths is not None:
-            write_csv(out, "fmt_check.csv", ["path"], [(p,) for p in fmt_paths])
-            names.append("fmt_check")
-        elif (out / "fmt_check.csv").is_file():
+            written += write_csv(out, "fmt_check.csv", ["path"], [(p,) for p in fmt_paths])
+        else:
             # This script's own output from an earlier --validate run; a stale
             # copy would misreport formatting. Nothing else in --out is touched.
-            (out / "fmt_check.csv").unlink()
-        summary.append(f"CSVs written to {out.as_posix()}: " + ", ".join(f"{n}.csv" for n in names))
+            clear_csv(out, "fmt_check.csv")
+        summary.append(f"CSVs written to {out.as_posix()}: " + ", ".join(written))
     else:
         summary.append("pass --out DIR to write the CSVs")
 
