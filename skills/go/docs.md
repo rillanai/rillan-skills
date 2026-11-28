@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Go Documentation Mode
 
 ## Purpose
@@ -14,11 +14,11 @@ Apply this skill with:
 This mode is for documentation work that materially changes developer understanding: package docs, symbol docs, README files, ADRs, API docs, runbooks, changelogs, and onboarding materials.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read the source before documenting it; do not write documentation from memory or assumption.
 - Verify examples by running them (or `go build`/`go vet` where applicable) when the repository treats examples as testable.
-- Issue independent tool calls (reading multiple files, checking multiple symbols) in parallel.
+- Issue independent tool calls (reading multiple files, checking multiple symbols) in parallel when your host supports it; otherwise run them sequentially.
 - When documenting behavior, cite the file and symbol you read — do not paraphrase without grounding.
 
 ## When To Use

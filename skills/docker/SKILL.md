@@ -6,7 +6,7 @@ description: Use when writing or reviewing Dockerfiles or OCI container images â
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.1.0 -->
+<!-- version: 3.1.1 -->
 # Dockerfile And Container Image Mode
 
 ## Purpose
@@ -21,11 +21,11 @@ This skill focuses on the image itself. For how the image is *run* inside a clus
 - Match the repository's existing toolchain (BuildKit, buildx, ko, kaniko, apko) rather than introducing a new one.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Build the image yourself and inspect the result. `docker build`, `docker image inspect`, and `docker history` (or `buildah`, `podman`) give evidence you can't get from reading a Dockerfile alone.
 - Run `dive`, `docker sbom`, `syft`, or `trivy image` against the built image before claiming size or vulnerability guarantees.
-- Issue independent tool calls (multiple build stages, vulnerability scans, SBOM generation, size diff) in parallel.
+- Issue independent tool calls (multiple build stages, vulnerability scans, SBOM generation, size diff) in parallel when your host supports it; otherwise run them sequentially.
 - For multi-arch builds, verify each platform actually builds â€” cross-compilation failure modes are platform-specific.
 
 ## Core Principles

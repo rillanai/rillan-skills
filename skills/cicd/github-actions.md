@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # GitHub Actions Mode
 
 ## Purpose
@@ -16,7 +16,7 @@ This skill is the GitHub Actions specialization layer. Pair it with `core.md` fo
 - Match existing workflow conventions when they are explicit and defensible.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Read every workflow in `.github/workflows/` before proposing changes — reusable workflows and shared composite actions are often hidden from a single-file view.
 - Validate workflow syntax with `actionlint` and shell snippets with `shellcheck`. Run these before committing.
