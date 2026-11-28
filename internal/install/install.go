@@ -164,13 +164,23 @@ type ModeFile struct {
 }
 
 // Pack is one resolved skill pack ready to be installed: a router plus its
-// bundled mode files.
+// bundled mode files and helper scripts.
 type Pack struct {
 	Name    string // directory name, e.g. "go"
 	Version string // from the router's version comment, "" if absent
 	Router  []byte // contents of SKILL.md
 	Modes   []ModeFile
+	// Scripts are the pack's `scripts/<name>.py` helpers, installed
+	// executable under the pack directory's scripts/ subdirectory.
+	Scripts []ModeFile
 }
+
+// scriptsDir is the per-pack subdirectory holding helper scripts.
+const scriptsDir = "scripts"
+
+// scriptNameExpr is the allowed form of a helper script's file name. Scripts
+// are stdlib Python so they run unchanged on Linux, macOS and Windows.
+var scriptNameExpr = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*\.py$`)
 
 // Run installs the requested packs into the target for each requested tool. It
 // returns the number of pack directories that were written (or would be
@@ -286,6 +296,8 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 		if !r.opts.DryRun {
 			if moving {
 				r.removeMoved(t, p.Name, prev.Files, relDest)
+			} else if prev != nil {
+				r.removeStale(t, p.Name, prev.Files, files, relDest)
 			}
 			r.man.upsert(entry)
 			r.dirty = true
@@ -354,11 +366,38 @@ func (r *runner) installPack(t Tool, base string, p Pack) error {
 	log("[+] %s/%s %s -> %s", t, p.Name, verb, marker)
 	if moving {
 		r.removeMoved(t, p.Name, prev.Files, relDest)
+	} else if prev != nil {
+		r.removeStale(t, p.Name, prev.Files, files, relDest)
 	}
 	r.man.upsert(entry)
 	r.dirty = true
 	r.count++
 	return nil
+}
+
+// removeStale deletes files a previous install of (t, pack) recorded inside
+// relDest that the bundled version no longer ships (a dropped mode file or
+// script), so an upgrade leaves exactly the current pack on disk. Files
+// another manifest entry still records are kept.
+func (r *runner) removeStale(t Tool, pack string, recorded, current []string, relDest string) {
+	for _, rel := range recorded {
+		if !isUnder(rel, relDest) || contains(current, rel) || r.man.sharedBy(rel, string(t), pack, nil) {
+			continue
+		}
+		p, ok := safeJoin(r.root, rel)
+		if !ok {
+			r.opts.Logger("[!] %s/%s: refusing to remove out-of-scope path %q", t, pack, rel)
+			continue
+		}
+		if err := os.Remove(p); err != nil {
+			if !os.IsNotExist(err) {
+				r.opts.Logger("[!] %s/%s: could not remove dropped file %s: %v", t, pack, p, err)
+			}
+			continue
+		}
+		pruneEmptyPackDir(p, pack)
+		r.opts.Logger("[-] %s/%s: removed %s (no longer in the pack)", t, pack, rel)
+	}
 }
 
 // removeMoved deletes the files an older install of (t, pack) recorded outside
@@ -401,7 +440,8 @@ func (r *runner) removeMoved(t Tool, pack string, recorded []string, relDest str
 	r.opts.Logger("[~] %s/%s: removed old install at %s", t, pack, strings.Join(removed, ", "))
 }
 
-// writePack writes a pack's directory (SKILL.md + mode files) under base.
+// writePack writes a pack's directory (SKILL.md, mode files and scripts/)
+// under base.
 func writePack(base string, p Pack) error {
 	dir := InstalledPath(base, p.Name)
 	if err := writeFile(filepath.Join(dir, routerFile), p.Router); err != nil {
@@ -409,6 +449,17 @@ func writePack(base string, p Pack) error {
 	}
 	for _, m := range p.Modes {
 		if err := writeFile(filepath.Join(dir, m.Name), m.Contents); err != nil {
+			return err
+		}
+	}
+	for _, s := range p.Scripts {
+		dest := filepath.Join(dir, scriptsDir, s.Name)
+		if err := writeFile(dest, s.Contents); err != nil {
+			return err
+		}
+		// Helper scripts are run by the agent; make them executable where
+		// the platform has the notion (a no-op on Windows).
+		if err := os.Chmod(dest, 0o755); err != nil { //nolint:gosec // scripts are meant to be executable
 			return err
 		}
 	}
@@ -435,6 +486,9 @@ func packFiles(base string, p Pack) []string {
 	files := []string{filepath.Join(dir, routerFile)}
 	for _, m := range p.Modes {
 		files = append(files, filepath.Join(dir, m.Name))
+	}
+	for _, s := range p.Scripts {
+		files = append(files, filepath.Join(dir, scriptsDir, s.Name))
 	}
 	return files
 }
@@ -479,13 +533,28 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// pruneEmptyPackDir removes the directory holding a just-removed file when it
-// is the pack's own directory and is now empty. Shared parents (a tool's
-// skills or agents directory) are never removed.
+// pruneEmptyPackDir removes the now-empty directories between a just-removed
+// file and its pack directory (e.g. scripts/, then the pack directory itself).
+// It does nothing for a file that is not inside a directory named after the
+// pack, so shared parents (a tool's skills or agents directory) are never
+// removed.
 func pruneEmptyPackDir(file, pack string) {
-	dir := filepath.Dir(file)
-	if filepath.Base(dir) == pack {
-		_ = os.Remove(dir) // fails harmlessly when not empty
+	var chain []string
+	for d := filepath.Dir(file); ; d = filepath.Dir(d) {
+		chain = append(chain, d)
+		if filepath.Base(d) == pack {
+			break
+		}
+		// Packs nest at most one level (scripts/); stop before reaching a
+		// shared parent.
+		if len(chain) > 2 || filepath.Dir(d) == d {
+			return
+		}
+	}
+	for _, d := range chain {
+		if os.Remove(d) != nil { // fails harmlessly when not empty
+			return
+		}
 	}
 }
 
@@ -555,6 +624,11 @@ func loadPacks(efs fs.FS, names []string) ([]Pack, error) {
 		if p.Router == nil {
 			return nil, fmt.Errorf("pack %q has no %s", name, routerFile)
 		}
+		scripts, err := loadScripts(efs, path.Join(dir, scriptsDir))
+		if err != nil {
+			return nil, fmt.Errorf("pack %q: %w", name, err)
+		}
+		p.Scripts = scripts
 		// Skill loaders (VS Code / Copilot in particular) silently drop a
 		// skill whose frontmatter name differs from its directory name.
 		if got := frontmatterName(p.Router); got != name {
@@ -564,6 +638,34 @@ func loadPacks(efs fs.FS, names []string) ([]Pack, error) {
 		p.Modes = modes
 		out = append(out, p)
 	}
+	return out, nil
+}
+
+// loadScripts reads a pack's scripts/ directory, if any. Only top-level
+// `<name>.py` files are scripts; names starting with "." or "_" (editor files,
+// __pycache__) are ignored, and any other file is an error so a non-portable
+// helper cannot ship by accident.
+func loadScripts(efs fs.FS, dir string) ([]ModeFile, error) {
+	entries, err := fs.ReadDir(efs, dir)
+	if err != nil {
+		return nil, nil // no scripts/ directory
+	}
+	var out []ModeFile
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") {
+			continue
+		}
+		if e.IsDir() || !scriptNameExpr.MatchString(n) {
+			return nil, fmt.Errorf("%s/%s: scripts must be top-level lowercase .py files", dir, n)
+		}
+		body, err := fs.ReadFile(efs, path.Join(dir, n))
+		if err != nil {
+			return nil, fmt.Errorf("read %s/%s: %w", dir, n, err)
+		}
+		out = append(out, ModeFile{Name: n, Contents: body})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
 

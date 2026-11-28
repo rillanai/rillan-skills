@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.0 -->
+<!-- version: 3.4.0 -->
 # Terraform Audit Deep Dive
 
 Use this contract only for an explicitly requested deep, phased audit of Terraform
@@ -65,6 +65,25 @@ bullets) and `DONE`; it has no `NEXT`.
 
 ## PHASE 1 - Inventory + Entrypoints
 
+Start with the bundled inventory script, where `<skill-dir>` is the directory
+holding this pack's `SKILL.md` (`.claude/skills/terraform/` or
+`.agents/skills/terraform/` once installed). It only reads the checkout:
+
+```sh
+python3 <skill-dir>/scripts/inventory.py --root <repo> --out <tmp-dir> [--exclude GLOB]... [--validate]
+```
+
+It prints totals and writes CSVs: `files`, `modules` (root/child role, basis, and
+`EVIDENCE`/`INFERENCE` label), `backends` (secrets redacted), `providers`
+(required, configured, locked), `blocks` (every top-level block with its key
+attributes), `module_calls` (call graph, source type, pin), and `errors`. Treat
+its output as source evidence, verify `INFERENCE` rows, and list unparsed or
+skipped files under `UNREVIEWED/INACCESSIBLE`. It skips hidden directories (so
+read `.github/` and other CI configuration yourself), vendored, build, and
+Go-ignored trees. `--validate` adds a read-only `terraform fmt -check`. If the
+script cannot run, build the same inventory by reading every `.tf` file and the
+lock files directly.
+
 Produce a concise, directory-grouped inventory:
 
 - every file, with one-line purpose; every directory, with purpose and
@@ -100,10 +119,12 @@ families:
 `resource_index.csv`
 
 ```csv
-resource_type,logical_name,module_path,provider,count_or_for_each,lifecycle_rules,dependencies_top
+resource_type,logical_name,module_path,provider,count_or_for_each,lifecycle_rules,dependencies_top,root_module,file,line
 ```
 
-- One row per resource or data block. Prefix data types with `data.`.
+- One row per resource or data block per module address that instantiates it.
+  Prefix data types with `data.`. `root_module` is the root directory the
+  address is relative to; `file` and `line` locate the block.
 - Set `module_path` to `root` for a root-module block or its full module address
   (for example, `module.networking.module.dns`) for a child-module block.
 - Preserve full module paths and exact dynamic `count`/`for_each` expressions;
@@ -117,17 +138,23 @@ resource_type,logical_name,module_path,provider,count_or_for_each,lifecycle_rule
 `module_index.csv`
 
 ```csv
-module,path,source,source_type,version,inputs,outputs,resources_managed,purpose
+module,path,source,source_type,version,inputs,outputs,resources_managed,purpose,root_module,file,line
 ```
 
 - One row per module call. `module` is the full call address; `path` is the
   resolved source filesystem path when accessible, otherwise blank; and `source`
   is the literal `source` argument. Classify `source_type` as `public_registry`,
-  `private_registry`, `local`, or `git`; `version` is the literal constraint
-  and is blank for local modules.
+  `private_registry`, `local`, or `git`, and as `other` for any other source
+  (`s3::`, `gcs::`, HTTP archives, `hg::`); `version` is the literal
+  constraint and is blank for local modules. `root_module`, `file`, and `line`
+  are as for `resource_index.csv`, locating the `module` block.
 - `inputs`, `outputs`, and `resources_managed` are numeric counts.
   `resources_managed` counts resource plus data blocks in the resolved module.
   Leave any unknown count blank and document the limitation.
+
+The Phase 1 script also writes both files with these headers; start from them,
+then fill `purpose` and complete blank counts and dependencies where you can
+prove them.
 
 Use `resource_index.part01.csv` and `module_index.part01.csv` naming when chunked.
 Add a provider/cloud count summary without creating another artifact family.

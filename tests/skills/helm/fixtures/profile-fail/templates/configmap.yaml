@@ -1,0 +1,9 @@
+{{- if not (has .Values.mode (list "standard" "staging")) }}
+{{- fail (printf "mode %q is not supported" .Values.mode) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  mode: {{ .Values.mode | quote }}

@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.3.1 -->
+<!-- version: 3.4.0 -->
 # Kubernetes Operator Audit Deep Dive
 
 ## Purpose
@@ -106,6 +106,15 @@ NEXT: <exact next phase name>
 - Phase 5 may synthesize, grade, prioritize, and plan.
 
 ## Phase Rules
+
+### Inventory Script (PHASES 1-2)
+Run the bundled helper before PHASE 1 or 2 (`<skill-dir>` is the directory holding this pack's `SKILL.md`: `.claude/skills/operator/` or `.agents/skills/operator/`):
+
+```bash
+python3 <skill-dir>/scripts/inventory.py --root /path/to/operator --out /tmp/operator-inventory
+```
+
+It parses Go with `go/ast` (needs `go`; exit 3 without it) and the CRD, `ValidatingAdmissionPolicy`/binding, and webhook-configuration manifests, then prints totals plus `UNREVIEWED/INACCESSIBLE` (exit 1 when non-empty) and writes `inventory.csv` (packages by role, manifest files), `api_index.csv` (group/versions, kinds, status, conditions, CEL/default/validation markers, conversion, CRD versions), `controller_index.csv` (reconcilers, registrations, watches, predicates, manager, webhooks, policies), `rbac.csv`, and `finalizers.csv` (any file over 500 rows is split into `<name>.partNN.csv`, matching the chunking rule below). Without `--out` it prints only the summary. It skips hidden directories (agent worktrees included), `vendor`, `node_modules`, `target`, `dist`, `build`, and `__pycache__`, lists what it skipped, and takes repeatable `--exclude GLOB` for in-scope exclusions. Its rows are evidence anchors, not conclusions: read the files they point to, then write the one-line purposes, ownership, and runtime fields yourself. Quote the CSVs as fenced `csv`, and keep `INFERENCE` rows as `INFERENCE`. If the script can't run, build the same inventory by hand: `go list ./...`, search for `+kubebuilder:` markers and `Reconcile(`/`SetupWithManager`/`NewControllerManagedBy`/`NewWebhookManagedBy`/`Finalizer(` call sites, and read `config/crd`, `config/webhook`, and admission-policy manifests.
 
 ### PHASE 1 - Inventory + Operator Surface
 Produce:
