@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: 2026 Rillan AI LLC
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for skills/go/scripts/inventory.py against the fixture module in
+fixtures/basic (see audit.md PHASE 1 and PHASE 2)."""
+
+import csv
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.skills._util import require_tools, run_script, script_path
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "basic"
+SCRIPT = "inventory.py"
+
+
+def read_csv(path):
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))
+
+
+class InventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="go-inventory-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def inventory(self, *extra, root=FIXTURE):
+        out = self.tmp / "out"
+        res = run_script("go", SCRIPT, "--root", root, "--out", out, "--no-deadcode", *extra)
+        return res, out
+
+    def test_function_index(self):
+        require_tools("go")
+        res, out = self.inventory()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(read_csv(out / "function_index.csv"), [
+            ["package", "file", "line", "kind", "receiver", "name", "exported", "doc",
+             "signature", "lines", "flags", "callers", "callees", "deadcode"],
+            ["example.com/fixture/cmd/app", "cmd/app/main.go", "13", "init", "", "init", "no", "no", "()", "1", "", "", "", ""],
+            ["example.com/fixture/cmd/app", "cmd/app/main.go", "15", "main", "", "main", "no", "no", "()", "6", "", "", "", ""],
+            ["example.com/fixture/greet", "greet/greet.go", "17", "method", "*Greeter", "Greet", "yes", "yes", "(name string) string", "3", "", "", "", ""],
+            ["example.com/fixture/greet", "greet/greet.go", "22", "func", "", "Hello", "yes", "yes", "(name string) string", "3", "", "", "", ""],
+            ["example.com/fixture/greet", "greet/greet.go", "26", "func", "", "normalize", "no", "no", "(s string) string", "6", "", "", "", ""],
+            ["example.com/fixture/greet", "greet/greet_test.go", "5", "test", "", "TestHello", "yes", "no", "(t *testing.T)", "5", "test", "", "", ""],
+            ["example.com/fixture/greet", "greet/tool.go", "5", "main", "", "main", "no", "no", "()", "1", "build-ignored", "", "", ""],
+            ["example.com/fixture/greet", "greet/zz_generated.go", "5", "func", "", "generatedHelper", "no", "no", "() int", "1", "generated", "", "", ""],
+            ["example.com/fixture/greet_test", "greet/example_test.go", "9", "example", "", "ExampleHello", "yes", "no", "()", "4", "test", "", "", ""],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "12", "method", "Set[T]", "Add", "yes", "yes", "(v T)", "1", "", "", "", ""],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "15", "func", "", "Trim", "yes", "yes", "(s string) string", "1", "", "", "", ""],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "18", "func", "", "Unused", "yes", "yes", "(a int, b int) int", "6", "", "", "", ""],
+        ])
+
+    def test_package_index(self):
+        require_tools("go")
+        res, out = self.inventory()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(read_csv(out / "package_index.csv"), [
+            ["package", "name", "dir", "kind", "go_files", "test_files", "ignored_files", "funcs", "methods",
+             "tests", "exported", "doc", "imports_internal", "imports_external", "imports_std", "imported_by",
+             "deadcode_unreachable", "error"],
+            ["example.com/fixture/cmd/app", "main", "cmd/app", "command", "1", "0", "0", "2", "0", "0", "0", "yes",
+             "example.com/fixture/greet", "", "4", "", "", ""],
+            ["example.com/fixture/greet", "greet", "greet", "library", "2", "2", "1", "4", "1", "2", "5", "yes",
+             "example.com/fixture/internal/util", "", "0", "example.com/fixture/cmd/app", "", ""],
+            ["example.com/fixture/internal/util", "util", "internal/util", "library", "1", "0", "0", "2", "1", "0", "5", "no",
+             "", "", "1", "example.com/fixture/greet", "", ""],
+        ])
+
+    def test_phase1_artifacts(self):
+        require_tools("go")
+        res, out = self.inventory()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(read_csv(out / "entrypoints.csv"), [
+            ["kind", "package", "file", "line", "symbol", "detail", "note"],
+            ["env", "example.com/fixture/cmd/app", "cmd/app/main.go", "18", "os.LookupEnv", "APP_TOKEN", "possible secret source (INFERENCE)"],
+            ["env", "example.com/fixture/cmd/app", "cmd/app/main.go", "19", "os.Getenv", "APP_NAME", ""],
+            ["init", "example.com/fixture/cmd/app", "cmd/app/main.go", "13", "init", "", ""],
+            ["main", "example.com/fixture/cmd/app", "cmd/app/main.go", "15", "main", "", ""],
+            ["main", "example.com/fixture/greet", "greet/tool.go", "5", "main", "", "build-ignored file"],
+            ["signal", "example.com/fixture/cmd/app", "cmd/app/main.go", "16", "os/signal.NotifyContext", "", ""],
+        ])
+        self.assertEqual(read_csv(out / "inventory_symbols.csv"), [
+            ["package", "file", "line", "kind", "receiver", "name", "doc", "signature"],
+            ["example.com/fixture/greet", "greet/greet.go", "7", "const", "", "DefaultName", "yes", ""],
+            ["example.com/fixture/greet", "greet/greet.go", "9", "var", "", "Version", "no", ""],
+            ["example.com/fixture/greet", "greet/greet.go", "12", "type", "", "Greeter", "yes", "struct"],
+            ["example.com/fixture/greet", "greet/greet.go", "17", "method", "*Greeter", "Greet", "yes", "(name string) string"],
+            ["example.com/fixture/greet", "greet/greet.go", "22", "func", "", "Hello", "yes", "(name string) string"],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "6", "type", "", "ID", "yes", "= string"],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "9", "type", "", "Set", "yes", "[T comparable] map[T]struct{}"],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "12", "method", "Set[T]", "Add", "yes", "(v T)"],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "15", "func", "", "Trim", "yes", "(s string) string"],
+            ["example.com/fixture/internal/util", "internal/util/util.go", "18", "func", "", "Unused", "yes", "(a int, b int) int"],
+        ])
+        self.assertEqual(read_csv(out / "inventory_files.csv"), [
+            ["path", "dir", "kind", "package", "flags", "lines", "exported"],
+            ["README.md", ".", "other", "", "", "1", ""],
+            ["cmd/app/main.go", "cmd/app", "go", "example.com/fixture/cmd/app", "", "20", "0"],
+            ["go.mod", ".", "go.mod", "", "", "3", ""],
+            ["greet/example_test.go", "greet", "go", "example.com/fixture/greet_test", "test", "12", ""],
+            ["greet/greet.go", "greet", "go", "example.com/fixture/greet", "", "31", "5"],
+            ["greet/greet_test.go", "greet", "go", "example.com/fixture/greet", "test", "9", ""],
+            ["greet/tool.go", "greet", "go", "example.com/fixture/greet", "build-ignored", "5", "0"],
+            ["greet/zz_generated.go", "greet", "go", "example.com/fixture/greet", "generated", "5", "0"],
+            ["internal/util/util.go", "internal/util", "go", "example.com/fixture/internal/util", "", "23", "5"],
+        ])
+        self.assertEqual(read_csv(out / "inventory_dirs.csv"), [
+            ["dir", "files", "go_files", "test_files", "package"],
+            [".", "2", "0", "0", ""],
+            ["cmd/app", "1", "1", "0", "example.com/fixture/cmd/app"],
+            ["greet", "5", "3", "2", "example.com/fixture/greet"],
+            ["internal/util", "1", "1", "0", "example.com/fixture/internal/util"],
+        ])
+
+    def test_summary(self):
+        require_tools("go")
+        res, _ = self.inventory()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for line in (
+            "- .go files: 7 (test: 2, generated: 1, build-ignored: 1, unlisted: 0)",
+            "- packages: 3 (command: 1, library: 2, load errors: 0)",
+            "- functions: 12 (example: 1, func: 5, init: 1, main: 2, method: 2, test: 1)",
+            "- exported symbols (non-test): 10",
+            "- command `example.com/fixture/cmd/app`: cmd/app/main.go:15",
+            "- env vars read (literal names): `APP_NAME`, `APP_TOKEN`",
+            "- deadcode: not run: --no-deadcode - evidence gap",
+            "- function_index.csv: 12 rows",
+        ):
+            self.assertIn(line, res.stdout.splitlines())
+        self.assertIn("INFERENCE: `callers`/`callees` are blank", res.stdout)
+
+    def test_deterministic(self):
+        require_tools("go")
+        first, out = self.inventory()
+        a = {p.name: p.read_bytes() for p in out.iterdir()}
+        second, _ = self.inventory()
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(a, {p.name: p.read_bytes() for p in out.iterdir()})
+
+    def test_parts(self):
+        require_tools("go")
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "function_index.csv").write_text("stale\n", encoding="utf-8")
+        res, _ = self.inventory()
+        whole = read_csv(out / "function_index.csv")
+        res, _ = self.inventory("--rows-per-part", "5")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        names = sorted(p.name for p in out.glob("function_index*.csv"))
+        self.assertEqual(names, ["function_index.part001.csv", "function_index.part002.csv", "function_index.part003.csv"])
+        parts = [read_csv(out / n) for n in names]
+        self.assertEqual([len(p) - 1 for p in parts], [5, 5, 2])
+        for p in parts:
+            self.assertEqual(p[0], whole[0])
+        self.assertEqual([r for p in parts for r in p[1:]], whole[1:])
+        self.assertIn("- function_index.part003.csv: 2 rows", res.stdout.splitlines())
+
+    def test_skips_flag_like_paths(self):
+        require_tools("go")
+        root = self.tmp / "mod"
+        shutil.copytree(FIXTURE, root)
+        (root / "-notes.txt").write_text("x\n", encoding="utf-8")
+        res, out = self.inventory(root=root)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        paths = [r[0] for r in read_csv(out / "inventory_files.csv")[1:]]
+        self.assertNotIn("-notes.txt", paths)
+        self.assertIn("README.md", paths)
+        self.assertIn("1 path(s) skipped because a component starts with '-': `-notes.txt`", res.stdout)
+
+    def test_deadcode(self):
+        require_tools("go", "deadcode")
+        res = run_script("go", SCRIPT, "--root", FIXTURE, "--out", self.tmp / "out")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        status = [ln for ln in res.stdout.splitlines() if ln.startswith("- deadcode: ")]
+        self.assertEqual(len(status), 1, res.stdout)
+        if not status[0].startswith("- deadcode: ran"):
+            self.skipTest("deadcode on PATH could not analyze the fixture: " + status[0])
+        rows = read_csv(self.tmp / "out" / "function_index.csv")[1:]
+        dead = sorted(r[5] for r in rows if r[13] == "unreachable")
+        self.assertEqual(dead, ["Add", "Greet", "Unused"])
+
+    def test_no_module_exits_1(self):
+        require_tools("go")
+        res = run_script("go", SCRIPT, "--root", self.tmp)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("go.mod", res.stderr)
+
+    def test_bad_root_exits_2(self):
+        res = run_script("go", SCRIPT, "--root", self.tmp / "missing")
+        self.assertEqual(res.returncode, 2)
+
+    def test_missing_go_exits_3(self):
+        empty = self.tmp / "empty-path"
+        empty.mkdir()
+        env = dict(os.environ, PATH=str(empty), PYTHONDONTWRITEBYTECODE="1")
+        res = subprocess.run([sys.executable, str(script_path("go", SCRIPT)), "--root", str(FIXTURE)],
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn("`go` is not on PATH", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
