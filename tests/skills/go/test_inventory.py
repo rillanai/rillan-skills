@@ -222,7 +222,12 @@ class InventoryTest(unittest.TestCase):
 
     def test_no_module_exits_1(self):
         require_tools("go")
-        res = run_script("go", SCRIPT, "--root", self.tmp)
+        bare = self.tmp / "no-module"
+        bare.mkdir()
+        env = {k: v for k, v in os.environ.items() if k not in ("GOFLAGS", "GOWORK", "GO111MODULE")}
+        env.update(GOWORK="off", PYTHONDONTWRITEBYTECODE="1")
+        res = subprocess.run([sys.executable, str(script_path("go", SCRIPT)), "--root", str(bare)],
+                             env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("go.mod", res.stderr)
 
@@ -269,6 +274,27 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(kind({"name": "TestX", "recv": ""}, "x", False), "func")
         self.assertEqual(kind({"name": "main", "recv": ""}, "lib", False), "func")
         self.assertEqual(kind({"name": "main", "recv": "T"}, "main", False), "method")
+
+    def test_within_across_drives(self):
+        import ntpath
+        import posixpath
+        within = self.mod.within
+        # ntpath.commonpath raises ValueError for different drives; within() must not.
+        self.assertFalse(within("C:\\Users\\r\\Temp\\out", "D:\\a\\repo", ntpath))
+        self.assertTrue(within("D:\\A\\Repo\\out", "d:\\a\\repo", ntpath))
+        self.assertTrue(within("D:\\a\\repo", "D:\\a\\repo", ntpath))
+        self.assertFalse(within("D:\\a\\repo2", "D:\\a\\repo", ntpath))
+        self.assertFalse(within("relative\\out", "D:\\a\\repo", ntpath))
+        self.assertTrue(within("/a/repo/out", "/a/repo", posixpath))
+        self.assertFalse(within("/a/repository", "/a/repo", posixpath))
+
+    def test_rel_outside_root(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            rel = self.mod.Rel(Path(a).resolve())
+            self.assertEqual(rel(Path(a) / "x" / "y.go"), "x/y.go")
+            self.assertEqual(rel(a), ".")
+            self.assertEqual(rel(b), Path(b).resolve().as_posix())
+            self.assertFalse(self.mod.is_within(b, a))
 
     def test_is_std(self):
         self.assertTrue(self.mod.is_std("net/http"))

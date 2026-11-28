@@ -72,7 +72,8 @@ vendor, target, dist, build, __pycache__), starts with '-', matches --exclude,
 or is the --out directory are skipped - files and packages alike - and listed
 in the summary.
 
-Offline: go runs with GOPROXY=off and GOTOOLCHAIN=local; missing modules are
+Offline: go runs with GOPROXY=off, GOTOOLCHAIN=local and GOWORK=off (one
+module per run; nested modules are reported, not loaded); missing modules are
 reported as dependency errors, not downloaded. `deadcode` (if on PATH) runs on
 the same absolute package pattern; tests are not used as its roots.
 
@@ -309,6 +310,8 @@ def go_env(extra=None):
     # No module downloads and no toolchain switching: helpers stay offline.
     env["GOPROXY"] = "off"
     env["GOTOOLCHAIN"] = "local"
+    # One module at a time: a go.work elsewhere must not widen or redirect it.
+    env["GOWORK"] = "off"
     env.update(extra or {})
     return env
 
@@ -336,17 +339,32 @@ def decode_stream(s):
         out.append(obj)
 
 
+def within(child, parent, pathmod=os.path):
+    """True when resolved path string child is parent or below it. False, not
+    an error, when they cannot be related (e.g. different Windows drives)."""
+    c, p = pathmod.normcase(child), pathmod.normcase(parent)
+    try:
+        return pathmod.commonpath([c, p]) == p
+    except ValueError:
+        return False
+
+
+def is_within(child, parent):
+    return within(str(Path(child).resolve()), str(Path(parent).resolve()))
+
+
 class Rel:
+    """Path relative to root with '/' separators; '.' for root itself. A path
+    outside root (or on another drive) comes back absolute."""
+
     def __init__(self, root):
         self.root = root
 
     def __call__(self, p):
-        p = Path(p)
-        try:
-            r = p.resolve().relative_to(self.root)
-        except ValueError:
-            r = Path(os.path.relpath(str(p.resolve()), str(self.root)))
-        s = r.as_posix()
+        p = Path(p).resolve()
+        if not is_within(p, self.root):
+            return p.as_posix()
+        s = Path(os.path.relpath(str(p), str(self.root))).as_posix()
         return "." if s in ("", ".") else s
 
 
@@ -535,7 +553,8 @@ def inventory(go, root, args):
         raise Failure("go env failed: " + first_line(res.stderr))
     genv = json.loads(res.stdout)
     gomod = genv.get("GOMOD", "")
-    if not gomod or gomod == os.devnull:
+    # Outside a module go reports os.devnull ("/dev/null", or "NUL" on Windows).
+    if not gomod or gomod.lower() in ("nul", "/dev/null", os.devnull.lower()) or not Path(gomod).is_file():
         raise Failure(f"no go.mod at or above {root}; run from a module root")
 
     res = run([go, "list", "-e", "-json=Dir,ImportPath,Name,Doc,Module,GoFiles,CgoFiles,TestGoFiles,"
@@ -551,8 +570,8 @@ def inventory(go, root, args):
     out_rel = None
     if args.out:
         out_dir = Path(args.out).resolve()
-        r = rel(out_dir)
-        out_rel = None if r.startswith("..") or Path(r).is_absolute() else r
+        if is_within(out_dir, root):
+            out_rel = rel(out_dir)
 
     skipped = defaultdict(set)
 
