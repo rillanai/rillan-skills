@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Rust Development Mode
 
 ## Purpose
@@ -18,10 +18,10 @@ This skill is intentionally thin. It is the default execution mode for writing R
 - Follow repository-specific commands, feature flags, MSRV constraints, and CI conventions when they are explicit.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Invoke tools to read code, find references, and run tests; do not describe what you would do.
-- Issue independent tool calls in parallel rather than sequentially.
+- Issue independent tool calls in parallel when your host supports it; otherwise run them sequentially.
 - Run the relevant `cargo check` / `cargo test` / `cargo clippy` commands yourself — do not claim a change is verified without tool output.
 
 ## Mode Focus
