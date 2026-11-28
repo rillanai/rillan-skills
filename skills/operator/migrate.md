@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Kubernetes Operator Migration Planning
 
 ## Purpose
@@ -13,11 +13,11 @@ If a graphify knowledge graph (`graphify-out/`) is present, use `graphify query`
 If no `graphify-out/` directory exists, ignore this section.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Use tools to inventory API versions, stored CRs, owner references, finalizers, and webhook registrations before proposing a plan.
 - Run `make generate`, `make manifests`, and `go test`/`envtest` after each migration step and report actual output.
-- Issue independent tool calls (reading API types across versions, scanning for conversion webhooks, checking RBAC) in parallel.
+- Issue independent tool calls (reading API types across versions, scanning for conversion webhooks, checking RBAC) in parallel when your host supports it; otherwise run them sequentially.
 - For CRD version flips and storage version changes, confirm the conversion path against code and tests rather than asserting correctness.
 
 ## Migration Concerns

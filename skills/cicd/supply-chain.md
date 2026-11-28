@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Supply Chain Security Mode
 
 ## Purpose
@@ -15,11 +15,11 @@ This skill is the release-integrity layer. Pair it with `core.md` for pipeline p
 - Keep organization-specific policy (required SLSA level, signing root of trust, verification enforcement point) in the invoking prompt.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Run the tools and read their output. `cosign verify`, `syft`, `grype`, `trivy`, `slsa-verifier`, `sigstore-rekor-cli` — evidence comes from invocations, not descriptions.
 - Inspect published artifacts directly (`cosign tree`, `oras manifest fetch`) to confirm that SBOM, signature, and provenance are actually attached, not just claimed to be.
-- Issue independent tool calls (scan source, scan image, fetch attestations, verify provenance) in parallel.
+- Issue independent tool calls (scan source, scan image, fetch attestations, verify provenance) in parallel when your host supports it; otherwise run them sequentially.
 - When migrating policy, test enforcement in a staging admission controller before turning it on in production.
 
 ## Mental Model
