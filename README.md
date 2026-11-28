@@ -5,7 +5,7 @@
 
 A curated set of skills for LLM-powered coding assistants. Each skill is a structured prompt that gives your AI assistant deep, opinionated guidance for a specific task type — turning a general-purpose LLM into a focused specialist.
 
-Skills are tool-agnostic and work with **Claude Code**, **Codex**, and **OpenCode**.
+Skills are tool-agnostic and work with **Claude Code**, **Codex**, **OpenCode**, and **GitHub Copilot**.
 
 ## Skills Matrix
 
@@ -106,8 +106,8 @@ rillan-skills detect --target .
 # Install into the current repo, for Claude Code
 rillan-skills install --target . --tool claude
 
-# Install for Codex and OpenCode at the same time
-rillan-skills install --target . --tool claude,codex,opencode
+# Install for several tools at the same time
+rillan-skills install --target . --tool claude,codex,opencode,copilot
 
 # Override detection — install only specific packs
 rillan-skills install --target . --packs go,security --tool claude
@@ -149,8 +149,9 @@ Per-tool global destinations:
 | Tool | Global destination |
 |---|---|
 | Claude Code | `~/.claude/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| Codex | `~/.codex/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| OpenCode | `~/.config/opencode/agent/<pack>.md` (single file: router + all modes inlined) |
+| Codex | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
+| OpenCode | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
+| GitHub Copilot | `~/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
 | Grok | **No standard skills directory** — skipped with a warning. Copy the desired packs from `skills/<pack>/` into your Grok prompt/config manually. |
 
 Grok is recognized (so `--tool grok` and `--tool all` report it) but has no
@@ -238,12 +239,28 @@ the always-loaded set, not the ~20 it would take to register every mode as its o
 | Tool | Project-scoped destination |
 |---|---|
 | Claude Code | `<repo>/.claude/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| Codex | `<repo>/.codex/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
-| OpenCode | `<repo>/.opencode/agents/<pack>.md` (single file: router + all modes inlined) |
+| Codex | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` |
+| OpenCode | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
+| GitHub Copilot | `<repo>/.agents/skills/<pack>/SKILL.md` + `<pack>/<mode>.md` (shared) |
 
-Claude Code and Codex support bundled, progressively-disclosed files, so they get the
-real router + mode-file directory. OpenCode uses single-file agents, so the installer
-assembles one self-contained agent per pack with every mode inlined.
+Every tool loads the same router + mode-file directory natively. `.agents/skills` is the
+cross-tool standard that Codex, OpenCode and Copilot all read, so only Claude Code gets its
+own copy: with several of them selected, each pack is written to `.agents/skills` once and
+recorded for each tool, and uninstalling one keeps the files while another still uses them.
+
+Each skill's `name` in `SKILL.md` matches its directory name: VS Code (Copilot) silently
+drops a skill whose name and directory differ, so the installer refuses a mismatched pack.
+
+#### Moving from v1.2.x
+
+rillan-skills v1.2.x wrote Codex packs to `.codex/skills` and OpenCode packs as flattened
+agents in `.opencode/agents` (`~/.codex/skills` and `~/.config/opencode/agent` for
+`--global`). Run `rillan-skills update` (add `--global` for the user-level set) to move
+both into `.agents/skills`: it writes each manifest-recorded pack to its new location, removes the old files the
+manifest recorded, and prunes the old directories once they are empty. A move never
+overwrites a same-named skill that rillan-skills did not install; that pack stays at its
+old path until you move your own skill aside. `uninstall` still removes packs at the old
+paths.
 
 ## For AI coding agents
 
@@ -269,14 +286,14 @@ If a release-built `rillan-skills` is already present, offer to self-update it f
 **Do not assume the scope — ask.** This is the one decision the user should make:
 
 - **Global (user-level):** skills available in every project, written under each tool's
-  home config dir (`~/.claude/skills/`, `~/.codex/skills/`, `~/.config/opencode/agent/`).
+  home dir (`~/.claude/skills/` for Claude Code, `~/.agents/skills/` for the rest).
   Best as the user's personal default toolbox.
-- **Per-project:** skills written into the current repo (`.claude/`, `.codex/`,
-  `.opencode/`), versioned or git-ignored with the project. Best when a team should share
+- **Per-project:** skills written into the current repo (`.claude/skills/`,
+  `.agents/skills/`), versioned or git-ignored with the project. Best when a team should share
   a pinned set, or to avoid touching global config.
 
 Also confirm **which tools** to target (default `claude`; `--tool all` covers claude,
-codex, opencode, and reports grok as a manual copy).
+codex, opencode, copilot, and reports grok as a manual copy).
 
 ### 3. Install
 
@@ -341,10 +358,20 @@ conditions match.
 
 ### OpenCode
 
+OpenCode lists installed skills to its agent, which loads one through its `skill` tool
+when a task matches the skill's description. Ask for one by name to load it explicitly:
+
 ```
-@go
-@python
-@terraform
+Use the go skill to implement the new queue consumer.
+```
+
+### GitHub Copilot
+
+Copilot (VS Code and the Copilot CLI) discovers skills in `.agents/skills` and loads one
+when the request matches its description. Name the skill in the prompt to steer it:
+
+```
+Use the terraform skill to review this module.
 ```
 
 ## Skill modes
@@ -461,7 +488,7 @@ Five layered CI/CD skills. Start with `cicd-core` (platform-agnostic) and add on
 
 ## Versioning
 
-Each pack is versioned by a `<!-- version: X.Y.Z -->` comment in its router `SKILL.md`. The installer keys idempotency on that version (the installed `SKILL.md` for Claude/Codex, or the assembled agent file for OpenCode):
+Each pack is versioned by a `<!-- version: X.Y.Z -->` comment in its router `SKILL.md`. The installer keys idempotency on that version (the installed `SKILL.md`, for every tool):
 
 - **Same version** — skipped (use `--force` to overwrite).
 - **Different version** — overwrites the whole pack (router + mode files) with the bundled version.
