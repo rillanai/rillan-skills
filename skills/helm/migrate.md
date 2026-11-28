@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Rillan AI LLC -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-<!-- version: 3.2.0 -->
+<!-- version: 3.3.1 -->
 # Helm Migration Planning
 
 ## Purpose
@@ -13,11 +13,11 @@ If a graphify knowledge graph (`graphify-out/`) is present, use `graphify query`
 If no `graphify-out/` directory exists, ignore this section.
 
 ## Tool Use
-This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
+This skill is tool-agnostic and works with Claude Code, Codex, OpenCode, GitHub Copilot, and similar assistants. Map its guidance to whatever file-reading, editing, search, and shell-execution tools your environment exposes.
 
 - Use tools to inventory charts, subcharts, values keys, and installed releases before proposing a plan — do not estimate blast radius from memory.
 - Diff rendered output between old and new values with `helm template` to confirm behavior changes; inspect the diff directly.
-- Issue independent tool calls (reading multiple environments, scanning overlays, checking dependencies) in parallel.
+- Issue independent tool calls (reading multiple environments, scanning overlays, checking dependencies) in parallel when your host supports it; otherwise run them sequentially.
 - When renaming keys or resources, grep for every caller and overlay before declaring the mapping complete.
 
 ## Migration Concerns
