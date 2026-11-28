@@ -12,7 +12,7 @@ import (
 // writeTestFile creates parent directories and writes contents to p.
 func writeTestFile(t *testing.T, p, contents string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(p, []byte(contents), 0o600); err != nil {
@@ -106,7 +106,7 @@ func TestRunDryRunReportsUnmanagedConflict(t *testing.T) {
 	var logs []string
 	n, err := Run(fixture(), Options{
 		Target: dir, Tools: []Tool{ToolClaude}, Packs: []string{"go"}, DryRun: true,
-		Logger: func(f string, a ...any) { logs = append(logs, f) },
+		Logger: func(f string, _ ...any) { logs = append(logs, f) },
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -125,7 +125,7 @@ func TestRunUpgradesLegacyInstallAndFillsEmptyDir(t *testing.T) {
 	dir := t.TempDir()
 	legacy := filepath.Join(dir, ".claude", "skills", "go", "SKILL.md")
 	writeTestFile(t, legacy, "---\nname: go\n---\n\n<!-- version: 2.0.0 -->\n# go\n")
-	if err := os.MkdirAll(filepath.Join(dir, ".claude", "skills", "security"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, ".claude", "skills", "security"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 
